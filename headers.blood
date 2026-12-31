@@ -1,0 +1,1433 @@
+/// Zero-allocation typed header parsers for RTSP 1.0 (RFC 2326) and RTSP 2.0 (RFC 7826):
+/// `CSeq`, `SessionView`, `TransportIter` / `TransportView`, `RangeView` (`npt`, `smpte`, `clock`),
+/// `RtpInfoIter` / `RtpInfoView`, and `PublicIter`.
+namespace rtsp_wire
+
+// ---------------------------------------------------------------------------
+// CSeq (RFC 2326 §12.17 / RFC 7826 §18.20)
+// ---------------------------------------------------------------------------
+
+/// Sequence number for an RTSP request-response pair (`CSeq: <u32>`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct CSeq {
+    pub value: u32
+}
+
+/// Parse a `CSeq` header value (strict unsigned 32-bit ASCII decimal integer).
+@inline
+pub fn CSeq.parse(raw: [u8]) -> CSeq fails { RtspError } {
+    let trimmed: [u8] = trim_ows(raw)
+    let .Some(v) = parse_u32_digits(trimmed) else { fail .InvalidCSeq }
+    CSeq { value: v }
+}
+
+// ---------------------------------------------------------------------------
+// SessionView (RFC 2326 §12.37 / RFC 7826 §18.49)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation view of a `Session` header (`<session-id>[;timeout=<secs>]`).
+@derive(Copy)
+pub struct SessionView {
+    /// Trimmed session identifier bytes.
+    pub id: [u8]
+    /// Optional timeout in seconds (`;timeout=<u32>`).
+    pub timeout: Option<u32>
+}
+
+/// Parse a `Session` header value with zero heap allocations.
+/// Accepts `"<id>"`, `"<id>;timeout=60"`, and tolerates extra `;`-separated parameters
+/// (matching RFC 7826 and real-world RTSP servers / `rtsp-types`).
+pub fn SessionView.parse(raw: [u8]) -> SessionView fails { RtspError } {
+    let n: u64 = raw.len()
+    let semi: u64 = match find_byte(raw, 59u8) {
+        .Some(pos) => pos,
+        .None => n,
+    }
+    let id: [u8] = trim_ows(raw[0u64..semi])
+    if id.len() == 0u64 {
+        fail .InvalidSession
+    }
+    // Validate session-id characters (RFC 7826 §20.39: ALPHA / DIGIT / "$" / "-" / "_" / "." / "+")
+    let k: u64 = 0u64
+    while k < id.len() {
+        let b: u8 = id[k]
+        if !is_vchar_byte(b) || b == 59u8 {
+            fail .InvalidSession
+        }
+        k += 1u64
+    }
+
+    let timeout: Option<u32> = .None
+    let p: u64 = semi
+    while p < n {
+        // Skip ';'
+        p += 1u64
+        let seg_start: u64 = p
+        while p < n && raw[p] != 59u8 {
+            p += 1u64
+        }
+        let seg: [u8] = trim_ows(raw[seg_start..p])
+        if seg.len() >= 8u64 && std.bytes.eq(seg[0u64..8u64], "timeout=") {
+            let val_raw: [u8] = trim_ows(seg[8u64..seg.len()])
+            let .Some(secs) = parse_u32_digits(val_raw) else { fail .InvalidSession }
+            timeout = .Some(secs)
+        }
+    }
+
+    SessionView { id, timeout }
+}
+
+// ---------------------------------------------------------------------------
+// TransportIter & TransportView (RFC 2326 §12.39 / RFC 7826 §18.54)
+// ---------------------------------------------------------------------------
+
+/// RTP transport profile (`AVP`, `AVPF`, `SAVP`, `SAVPF`, or extension).
+@derive(Copy, Eq, Hash, Show)
+pub enum RtpProfile {
+    Avp
+    AvpF
+    SAvp
+    SAvpF
+    Other
+}
+
+/// Canonical profile string (`"AVP"`, `"AVPF"`, `"SAVP"`, `"SAVPF"`, `"OTHER"`).
+@inline(always)
+pub fn RtpProfile.as_str(p: RtpProfile) -> str {
+    match p {
+        .Avp => "AVP",
+        .AvpF => "AVPF",
+        .SAvp => "SAVP",
+        .SAvpF => "SAVPF",
+        .Other => "OTHER",
+    }
+}
+
+/// Lower transport protocol (`UDP`, `TCP`, or extension).
+@derive(Copy, Eq, Hash, Show)
+pub enum LowerTransport {
+    Udp
+    Tcp
+    Other
+}
+
+/// Canonical lower-transport string (`"UDP"`, `"TCP"`, `"OTHER"`).
+@inline(always)
+pub fn LowerTransport.as_str(t: LowerTransport) -> str {
+    match t {
+        .Udp => "UDP",
+        .Tcp => "TCP",
+        .Other => "OTHER",
+    }
+}
+
+/// Transport `mode` parameter value.
+@derive(Copy, Eq, Hash, Show)
+pub enum TransportMode {
+    Unspecified
+    Play
+    Record
+    PlayAndRecord
+    Other
+}
+
+// Compact TransportView flag bits (keeps TransportView <= 64 bytes for zero-copy cache-line @derive(Copy))
+priv const TF_IS_RTP: u16 = 0x0001u16
+priv const TF_UNICAST: u16 = 0x0002u16
+priv const TF_MULTICAST: u16 = 0x0004u16
+priv const TF_HAS_INTERLEAVED: u16 = 0x0008u16
+priv const TF_INTERLEAVED_SINGLE: u16 = 0x0010u16
+priv const TF_HAS_CLIENT_PORT: u16 = 0x0020u16
+priv const TF_CLIENT_PORT_SINGLE: u16 = 0x0040u16
+priv const TF_HAS_SERVER_PORT: u16 = 0x0080u16
+priv const TF_SERVER_PORT_SINGLE: u16 = 0x0100u16
+priv const TF_HAS_PORT: u16 = 0x0200u16
+priv const TF_PORT_SINGLE: u16 = 0x0400u16
+priv const TF_HAS_SSRC: u16 = 0x0800u16
+priv const TF_HAS_TTL: u16 = 0x1000u16
+priv const TF_HAS_LAYERS: u16 = 0x2000u16
+priv const TF_RTCP_MUX: u16 = 0x4000u16
+priv const TF_APPEND: u16 = 0x8000u16
+
+/// Zero-allocation cache-line-sized (`<= 64` bytes) parsed view of a single RTSP `Transport` spec.
+@derive(Copy)
+pub struct TransportView {
+    /// Full trimmed wire slice of this transport spec.
+    pub raw: [u8]
+    /// Decoded RTP profile (`AVP`, `AVPF`, `SAVP`, `SAVPF`, or `Other`).
+    pub profile: RtpProfile
+    /// Explicit lower transport (`TCP` / `UDP` / `Other`), or `.None` when omitted.
+    pub lower_transport: Option<LowerTransport>
+    /// Transport `mode` (`PLAY`, `RECORD`, `PLAY,RECORD`, or `Other`).
+    pub mode: TransportMode
+    priv flags: u16
+    priv spec_len: u16
+    priv dest_start: u16
+    priv dest_len: u16
+    priv src_start: u16
+    priv src_len: u16
+    priv interleaved_a: u8
+    priv interleaved_b: u8
+    priv ttl_val: u8
+    priv client_p0: u16
+    priv client_p1: u16
+    priv server_p0: u16
+    priv server_p1: u16
+    priv port_p0: u16
+    priv port_p1: u16
+    priv ssrc_val: u32
+    priv layers_val: u32
+}
+
+/// Raw protocol/profile/lower-transport prefix (e.g. `RTP/AVP/TCP`, `RTP/AVP`, `RTP/SAVPF/UDP`).
+@inline(always)
+pub fn TransportView.spec_raw(t: TransportView) -> [u8] {
+    t.raw[0u64..t.spec_len.to_u64()]
+}
+
+/// True iff protocol prefix begins with `RTP/`.
+@inline(always)
+pub fn TransportView.is_rtp(t: TransportView) -> bool { (t.flags & TF_IS_RTP) != 0u16 }
+
+/// True iff `;unicast` was specified.
+@inline(always)
+pub fn TransportView.unicast(t: TransportView) -> bool { (t.flags & TF_UNICAST) != 0u16 }
+
+/// True iff `;multicast` was specified.
+@inline(always)
+pub fn TransportView.multicast(t: TransportView) -> bool { (t.flags & TF_MULTICAST) != 0u16 }
+
+/// Interleaved binary channels `(rtp_ch, rtcp_ch)` (`(ch, ch)` when single channel).
+@inline(always)
+pub fn TransportView.interleaved(t: TransportView) -> Option<(u8, u8)> {
+    if (t.flags & TF_HAS_INTERLEAVED) != 0u16 {
+        .Some((t.interleaved_a, t.interleaved_b))
+    } else {
+        .None
+    }
+}
+
+/// True iff `interleaved` specified a single channel without `-<end>`.
+@inline(always)
+pub fn TransportView.interleaved_single(t: TransportView) -> bool {
+    (t.flags & TF_INTERLEAVED_SINGLE) != 0u16
+}
+
+/// Client RTP/RTCP UDP port pair (`client_port=5000-5001` or `client_port=5000`).
+@inline(always)
+pub fn TransportView.client_port(t: TransportView) -> Option<(u16, u16)> {
+    if (t.flags & TF_HAS_CLIENT_PORT) != 0u16 {
+        .Some((t.client_p0, t.client_p1))
+    } else {
+        .None
+    }
+}
+
+/// True iff `client_port` specified a single port without `-<end>`.
+@inline(always)
+pub fn TransportView.client_port_single(t: TransportView) -> bool {
+    (t.flags & TF_CLIENT_PORT_SINGLE) != 0u16
+}
+
+/// Server RTP/RTCP UDP port pair (`server_port=6000-6001` or `server_port=6000`).
+@inline(always)
+pub fn TransportView.server_port(t: TransportView) -> Option<(u16, u16)> {
+    if (t.flags & TF_HAS_SERVER_PORT) != 0u16 {
+        .Some((t.server_p0, t.server_p1))
+    } else {
+        .None
+    }
+}
+
+/// True iff `server_port` specified a single port without `-<end>`.
+@inline(always)
+pub fn TransportView.server_port_single(t: TransportView) -> bool {
+    (t.flags & TF_SERVER_PORT_SINGLE) != 0u16
+}
+
+/// Multicast RTP/RTCP UDP port pair (`port=5000-5001` or `port=5000`).
+@inline(always)
+pub fn TransportView.port(t: TransportView) -> Option<(u16, u16)> {
+    if (t.flags & TF_HAS_PORT) != 0u16 {
+        .Some((t.port_p0, t.port_p1))
+    } else {
+        .None
+    }
+}
+
+/// Stream SSRC (`ssrc=8HEX`, first SSRC when slash-separated in RTSP 2.0).
+@inline(always)
+pub fn TransportView.ssrc(t: TransportView) -> Option<u32> {
+    if (t.flags & TF_HAS_SSRC) != 0u16 { .Some(t.ssrc_val) } else { .None }
+}
+
+/// Optional `destination=<addr>` or `dest_addr=...` slice.
+@inline(always)
+pub fn TransportView.destination(t: TransportView) -> Option<[u8]> {
+    if t.dest_len > 0u16 {
+        let s: u64 = t.dest_start.to_u64()
+        .Some(t.raw[s..s + t.dest_len.to_u64()])
+    } else {
+        .None
+    }
+}
+
+/// Optional `source=<addr>` or `src_addr=...` slice.
+@inline(always)
+pub fn TransportView.source(t: TransportView) -> Option<[u8]> {
+    if t.src_len > 0u16 {
+        let s: u64 = t.src_start.to_u64()
+        .Some(t.raw[s..s + t.src_len.to_u64()])
+    } else {
+        .None
+    }
+}
+
+/// Optional multicast time-to-live (`ttl=<u8>`).
+@inline(always)
+pub fn TransportView.ttl(t: TransportView) -> Option<u8> {
+    if (t.flags & TF_HAS_TTL) != 0u16 { .Some(t.ttl_val) } else { .None }
+}
+
+/// Optional multicast layers (`layers=<u32>`, RTSP 2.0).
+@inline(always)
+pub fn TransportView.layers(t: TransportView) -> Option<u32> {
+    if (t.flags & TF_HAS_LAYERS) != 0u16 { .Some(t.layers_val) } else { .None }
+}
+
+/// True iff `;RTCP-mux` was specified (RFC 7826).
+@inline(always)
+pub fn TransportView.rtcp_mux(t: TransportView) -> bool { (t.flags & TF_RTCP_MUX) != 0u16 }
+
+/// True iff `;append` was specified (RTSP 1.0 RECORD).
+@inline(always)
+pub fn TransportView.append(t: TransportView) -> bool { (t.flags & TF_APPEND) != 0u16 }
+
+priv fn parse_u8_pair(raw: [u8], base_off: u64) -> (u8, u8, bool) fails { RtspError } {
+    match find_byte(raw, 45u8) {
+        .Some(dash) => {
+            let .Some(a) = parse_u8_digits(raw[0u64..dash]) else {
+                fail .InvalidTransport { offset: base_off }
+            }
+            let .Some(b) = parse_u8_digits(raw[dash + 1u64..raw.len()]) else {
+                fail .InvalidTransport { offset: base_off + dash + 1u64 }
+            }
+            (a, b, false)
+        },
+        .None => {
+            let .Some(a) = parse_u8_digits(raw) else {
+                fail .InvalidTransport { offset: base_off }
+            }
+            (a, a, true)
+        },
+    }
+}
+
+priv fn parse_u16_pair(raw: [u8], base_off: u64) -> (u16, u16, bool) fails { RtspError } {
+    match find_byte(raw, 45u8) {
+        .Some(dash) => {
+            let .Some(a) = parse_u16_digits(raw[0u64..dash]) else {
+                fail .InvalidTransport { offset: base_off }
+            }
+            let .Some(b) = parse_u16_digits(raw[dash + 1u64..raw.len()]) else {
+                fail .InvalidTransport { offset: base_off + dash + 1u64 }
+            }
+            (a, b, false)
+        },
+        .None => {
+            let .Some(a) = parse_u16_digits(raw) else {
+                fail .InvalidTransport { offset: base_off }
+            }
+            (a, a, true)
+        },
+    }
+}
+
+priv fn parse_transport_mode(raw: [u8], base_off: u64) -> TransportMode fails { RtspError } {
+    let inner: [u8] = raw
+    if inner.len() >= 1u64 && (inner[0u64] == 34u8 || inner[inner.len() - 1u64] == 34u8) {
+        if inner.len() < 2u64 || inner[0u64] != 34u8 || inner[inner.len() - 1u64] != 34u8 {
+            fail .InvalidTransport { offset: base_off }
+        }
+        inner = inner[1u64..inner.len() - 1u64]
+    }
+    let has_play: bool = false
+    let has_record: bool = false
+    let has_other: bool = false
+    let any_tok: bool = false
+    let p: u64 = 0u64
+    let n: u64 = inner.len()
+    while p <= n {
+        let start: u64 = p
+        while p < n && inner[p] != 44u8 {
+            p += 1u64
+        }
+        let tok: [u8] = trim_ows(inner[start..p])
+        if tok.len() > 0u64 {
+            any_tok = true
+            if eq_ignore_ascii_case(tok, "play") {
+                has_play = true
+            } else if eq_ignore_ascii_case(tok, "record") {
+                has_record = true
+            } else {
+                has_other = true
+            }
+        }
+        if p == n {
+            break
+        }
+        p += 1u64
+    }
+    if !any_tok {
+        fail .InvalidTransport { offset: base_off }
+    }
+    if has_other {
+        return .Other
+    }
+    if has_play && has_record {
+        return .PlayAndRecord
+    }
+    if has_play {
+        return .Play
+    }
+    .Record
+}
+
+/// Parse a single RTSP `Transport` spec (without top-level commas) into a zero-alloc `TransportView`.
+pub fn TransportView.parse_one(raw: [u8]) -> TransportView fails { RtspError } {
+    let trimmed: [u8] = trim_ows(raw)
+    let n: u64 = trimmed.len()
+    if n == 0u64 || n > 65535u64 {
+        fail .InvalidTransport { offset: 0u64 }
+    }
+
+    // Split spec prefix before first ';'
+    let semi: u64 = match find_byte(trimmed, 59u8) {
+        .Some(pos) => pos,
+        .None => n,
+    }
+    let spec: [u8] = trim_ows(trimmed[0u64..semi])
+    if spec.len() == 0u64 {
+        fail .InvalidTransport { offset: 0u64 }
+    }
+
+    let flags: u16 = 0u16
+    let profile: RtpProfile = .Other
+    let lower_transport: Option<LowerTransport> = .None
+
+    // Parse protocol/profile[/lower]
+    match find_byte(spec, 47u8) {
+        .Some(s1) => {
+            let proto: [u8] = spec[0u64..s1]
+            let rest1: [u8] = spec[s1 + 1u64..spec.len()]
+            if proto.len() == 0u64 || rest1.len() == 0u64 {
+                fail .InvalidTransport { offset: s1 }
+            }
+            if std.bytes.eq(proto, "RTP") {
+                flags = flags | TF_IS_RTP
+                let prof_slice: [u8] = rest1
+                match find_byte(rest1, 47u8) {
+                    .Some(s2) => {
+                        prof_slice = rest1[0u64..s2]
+                        let lt_slice: [u8] = rest1[s2 + 1u64..rest1.len()]
+                        if prof_slice.len() == 0u64 || lt_slice.len() == 0u64 {
+                            fail .InvalidTransport { offset: s1 + 1u64 + s2 }
+                        }
+                        if find_byte(lt_slice, 47u8) is .Some(_) {
+                            fail .InvalidTransport { offset: s1 + 1u64 + s2 }
+                        }
+                        if std.bytes.eq(lt_slice, "TCP") {
+                            lower_transport = .Some(.Tcp)
+                        } else if std.bytes.eq(lt_slice, "UDP") {
+                            lower_transport = .Some(.Udp)
+                        } else {
+                            lower_transport = .Some(.Other)
+                        }
+                    },
+                    .None => (),
+                }
+                if std.bytes.eq(prof_slice, "AVP") {
+                    profile = .Avp
+                } else if std.bytes.eq(prof_slice, "AVPF") {
+                    profile = .AvpF
+                } else if std.bytes.eq(prof_slice, "SAVP") {
+                    profile = .SAvp
+                } else if std.bytes.eq(prof_slice, "SAVPF") {
+                    profile = .SAvpF
+                } else {
+                    profile = .Other
+                }
+            }
+        },
+        .None => {
+            if !is_valid_token(spec) {
+                fail .InvalidTransport { offset: 0u64 }
+            }
+        },
+    }
+
+    let mode: TransportMode = .Unspecified
+    let dest_start: u16 = 0u16
+    let dest_len: u16 = 0u16
+    let src_start: u16 = 0u16
+    let src_len: u16 = 0u16
+    let interleaved_a: u8 = 0u8
+    let interleaved_b: u8 = 0u8
+    let ttl_val: u8 = 0u8
+    let client_p0: u16 = 0u16
+    let client_p1: u16 = 0u16
+    let server_p0: u16 = 0u16
+    let server_p1: u16 = 0u16
+    let port_p0: u16 = 0u16
+    let port_p1: u16 = 0u16
+    let ssrc_val: u32 = 0u32
+    let layers_val: u32 = 0u32
+
+    let p: u64 = semi
+    while p < n {
+        // Consume ';'
+        p += 1u64
+        let seg_start: u64 = p
+        let in_q: bool = false
+        while p < n {
+            let b: u8 = trimmed[p]
+            if in_q {
+                if b == 92u8 && p + 1u64 < n {
+                    p += 2u64
+                } else if b == 34u8 {
+                    in_q = false
+                    p += 1u64
+                } else {
+                    p += 1u64
+                }
+            } else if b == 34u8 {
+                in_q = true
+                p += 1u64
+            } else if b == 59u8 {
+                break
+            } else {
+                p += 1u64
+            }
+        }
+        if in_q {
+            fail .InvalidTransport { offset: seg_start }
+        }
+        let seg_lo: u64 = seg_start
+        let seg_hi: u64 = p
+        while seg_lo < seg_hi && is_ows_byte(trimmed[seg_lo]) {
+            seg_lo += 1u64
+        }
+        while seg_hi > seg_lo && is_ows_byte(trimmed[seg_hi - 1u64]) {
+            seg_hi -= 1u64
+        }
+        let seg: [u8] = trimmed[seg_lo..seg_hi]
+        if seg.len() == 0u64 {
+            continue
+        }
+        let eq_opt: Option<u64> = find_byte(seg, 61u8)
+        let key: [u8] = match eq_opt {
+            .Some(eq) => trim_ows(seg[0u64..eq]),
+            .None => seg,
+        }
+        let has_val: bool = eq_opt is .Some(_)
+        let val_lo_abs: u64 = seg_lo
+        let val_hi_abs: u64 = seg_lo
+        match eq_opt {
+            .Some(eq) => {
+                val_lo_abs = seg_lo + eq + 1u64
+                val_hi_abs = seg_hi
+                while val_lo_abs < val_hi_abs && is_ows_byte(trimmed[val_lo_abs]) {
+                    val_lo_abs += 1u64
+                }
+                while val_hi_abs > val_lo_abs && is_ows_byte(trimmed[val_hi_abs - 1u64]) {
+                    val_hi_abs -= 1u64
+                }
+            },
+            .None => (),
+        }
+        let val: [u8] = trimmed[val_lo_abs..val_hi_abs]
+        if key.len() == 0u64 {
+            fail .InvalidTransport { offset: seg_lo }
+        }
+
+        if std.bytes.eq(key, "unicast") {
+            flags = flags | TF_UNICAST
+        } else if std.bytes.eq(key, "multicast") {
+            flags = flags | TF_MULTICAST
+        } else if std.bytes.eq(key, "interleaved") {
+            if !has_val { fail .InvalidTransport { offset: seg_lo } }
+            let pair: (u8, u8, bool) = parse_u8_pair(val, val_lo_abs)?
+            flags = flags | TF_HAS_INTERLEAVED
+            if pair.2 {
+                flags = flags | TF_INTERLEAVED_SINGLE
+            } else {
+                flags = flags & ~TF_INTERLEAVED_SINGLE
+            }
+            interleaved_a = pair.0
+            interleaved_b = pair.1
+        } else if std.bytes.eq(key, "client_port") {
+            if !has_val { fail .InvalidTransport { offset: seg_lo } }
+            let pair: (u16, u16, bool) = parse_u16_pair(val, val_lo_abs)?
+            flags = flags | TF_HAS_CLIENT_PORT
+            if pair.2 {
+                flags = flags | TF_CLIENT_PORT_SINGLE
+            } else {
+                flags = flags & ~TF_CLIENT_PORT_SINGLE
+            }
+            client_p0 = pair.0
+            client_p1 = pair.1
+        } else if std.bytes.eq(key, "server_port") {
+            if !has_val { fail .InvalidTransport { offset: seg_lo } }
+            let pair: (u16, u16, bool) = parse_u16_pair(val, val_lo_abs)?
+            flags = flags | TF_HAS_SERVER_PORT
+            if pair.2 {
+                flags = flags | TF_SERVER_PORT_SINGLE
+            } else {
+                flags = flags & ~TF_SERVER_PORT_SINGLE
+            }
+            server_p0 = pair.0
+            server_p1 = pair.1
+        } else if std.bytes.eq(key, "port") {
+            if !has_val { fail .InvalidTransport { offset: seg_lo } }
+            let pair: (u16, u16, bool) = parse_u16_pair(val, val_lo_abs)?
+            flags = flags | TF_HAS_PORT
+            if pair.2 {
+                flags = flags | TF_PORT_SINGLE
+            } else {
+                flags = flags & ~TF_PORT_SINGLE
+            }
+            port_p0 = pair.0
+            port_p1 = pair.1
+        } else if std.bytes.eq(key, "ssrc") {
+            if !has_val || val.len() == 0u64 { fail .InvalidTransport { offset: seg_lo } }
+            let sp: u64 = 0u64
+            let vn: u64 = val.len()
+            let got_first: bool = false
+            while sp <= vn {
+                let s0: u64 = sp
+                while sp < vn && val[sp] != 47u8 {
+                    sp += 1u64
+                }
+                let .Some(sval) = parse_hex_u32_8(val[s0..sp]) else {
+                    fail .InvalidTransport { offset: val_lo_abs + s0 }
+                }
+                if !got_first {
+                    got_first = true
+                    ssrc_val = sval
+                    flags = flags | TF_HAS_SSRC
+                }
+                if sp == vn {
+                    break
+                }
+                sp += 1u64
+            }
+        } else if std.bytes.eq(key, "mode") {
+            if !has_val { fail .InvalidTransport { offset: seg_lo } }
+            mode = parse_transport_mode(val, val_lo_abs)?
+        } else if std.bytes.eq(key, "destination") || std.bytes.eq(key, "dest_addr") {
+            if !has_val || val.len() == 0u64 { fail .InvalidTransport { offset: seg_lo } }
+            dest_start = val_lo_abs.to_u16()
+            dest_len = val.len().to_u16()
+        } else if std.bytes.eq(key, "source") || std.bytes.eq(key, "src_addr") {
+            if !has_val || val.len() == 0u64 { fail .InvalidTransport { offset: seg_lo } }
+            src_start = val_lo_abs.to_u16()
+            src_len = val.len().to_u16()
+        } else if std.bytes.eq(key, "ttl") {
+            if !has_val { fail .InvalidTransport { offset: seg_lo } }
+            let .Some(t) = parse_u8_digits(val) else { fail .InvalidTransport { offset: val_lo_abs } }
+            ttl_val = t
+            flags = flags | TF_HAS_TTL
+        } else if std.bytes.eq(key, "layers") {
+            if !has_val { fail .InvalidTransport { offset: seg_lo } }
+            let .Some(l) = parse_u32_digits(val) else { fail .InvalidTransport { offset: val_lo_abs } }
+            layers_val = l
+            flags = flags | TF_HAS_LAYERS
+        } else if std.bytes.eq(key, "RTCP-mux") {
+            flags = flags | TF_RTCP_MUX
+        } else if std.bytes.eq(key, "append") {
+            flags = flags | TF_APPEND
+        }
+    }
+
+    TransportView {
+        raw: trimmed,
+        profile,
+        lower_transport,
+        mode,
+        flags,
+        spec_len: spec.len().to_u16(),
+        dest_start,
+        dest_len,
+        src_start,
+        src_len,
+        interleaved_a,
+        interleaved_b,
+        ttl_val,
+        client_p0,
+        client_p1,
+        server_p0,
+        server_p1,
+        port_p0,
+        port_p1,
+        ssrc_val,
+        layers_val,
+    }
+}
+
+/// Zero-allocation `@derive(Copy)` iterator over comma-separated `Transport` specifications.
+@derive(Copy)
+pub struct TransportIter {
+    priv data: [u8]
+    priv pos: u64
+    priv done: bool
+}
+
+/// Create a `TransportIter` over the value of a `Transport` header.
+@inline(always)
+pub fn TransportIter.new(data: [u8]) -> TransportIter {
+    TransportIter { data, pos: 0u64, done: false }
+}
+
+/// Yield the next parsed `TransportView`, or `.None` when complete.
+pub fn TransportIter.next(mut it: TransportIter) -> Option<TransportView> fails { RtspError } {
+    if it.done {
+        return .None
+    }
+    let n: u64 = it.data.len()
+    let p: u64 = it.pos
+    while p < n && is_ows_byte(it.data[p]) {
+        p += 1u64
+    }
+    if p >= n {
+        it.done = true
+        return .None
+    }
+    let start: u64 = p
+    let in_q: bool = false
+    while p < n {
+        let b: u8 = it.data[p]
+        if in_q {
+            if b == 92u8 && p + 1u64 < n {
+                p += 2u64
+            } else if b == 34u8 {
+                in_q = false
+                p += 1u64
+            } else {
+                p += 1u64
+            }
+        } else if b == 34u8 {
+            in_q = true
+            p += 1u64
+        } else if b == 44u8 {
+            break
+        } else {
+            p += 1u64
+        }
+    }
+    if in_q {
+        it.done = true
+        fail .InvalidTransport { offset: start }
+    }
+    let seg: [u8] = it.data[start..p]
+    if p < n && it.data[p] == 44u8 {
+        it.pos = p + 1u64
+    } else {
+        it.pos = n
+        it.done = true
+    }
+    .Some(TransportView.parse_one(seg)?)
+}
+
+// ---------------------------------------------------------------------------
+// RangeView (RFC 2326 §12.29 / RFC 7826 §18.40: NPT, SMPTE, Clock)
+// ---------------------------------------------------------------------------
+
+/// Normal Play Time instant (RFC 7826 §4.4.2).
+@derive(Copy, Eq, Show)
+pub enum NptTime {
+    /// Live instant (`now`).
+    Now
+    /// Seconds with optional nanosecond fraction (`<secs>[.<frac>]`).
+    Seconds { pub secs: u64, pub nanos: Option<u32> }
+    /// `HH:MM:SS[.<frac>]` with `minutes < 60` and `seconds < 60`.
+    Hms { pub hours: u64, pub minutes: u8, pub seconds: u8, pub nanos: Option<u32> }
+}
+
+/// Normal Play Time range (`npt`, `npt=a-`, `npt=-b`, `npt=a-b`).
+@derive(Copy, Eq, Show)
+pub enum NptRange {
+    Empty
+    From(NptTime)
+    To(NptTime)
+    FromTo { pub start: NptTime, pub end: NptTime }
+}
+
+/// SMPTE frame-rate flavor (RFC 7826 §4.4.1).
+@derive(Copy, Eq, Show)
+pub enum SmpteType {
+    /// `smpte` (30 fps).
+    Smpte
+    /// `smpte-30-drop` (29.97 fps drop-frame).
+    Smpte30Drop
+    /// `smpte-25` (25 fps).
+    Smpte25
+    /// Extension `smpte-*` flavor.
+    Other
+}
+
+/// SMPTE relative timecode (`HH:MM:SS[:FF[.SF]]`).
+@derive(Copy, Eq, Show)
+pub struct SmpteTime {
+    pub hours: u8
+    pub minutes: u8
+    pub seconds: u8
+    pub frames: Option<u8>
+    pub subframes: Option<u8>
+}
+
+/// SMPTE range (`smpte=a-b`, `smpte=a-`, `smpte=-b`, or empty).
+@derive(Copy, Eq, Show)
+pub struct SmpteRange {
+    pub kind: SmpteType
+    pub start: Option<SmpteTime>
+    pub end: Option<SmpteTime>
+}
+
+/// Absolute UTC time (`YYYYMMDDTHHMMSS[.<frac>]Z`, RFC 7826 §4.4.3).
+@derive(Copy, Eq, Show)
+pub struct ClockTime {
+    /// Decimal `YYYYMMDD`.
+    pub date: u32
+    /// Decimal `HHMMSS`.
+    pub time: u32
+    /// Optional fractional nanoseconds (`0..=999_999_999`).
+    pub nanos: Option<u32>
+}
+
+/// Absolute UTC clock range (`clock=a-b`, `clock=a-`, `clock=-b`, or empty).
+@derive(Copy, Eq, Show)
+pub struct ClockRange {
+    pub start: Option<ClockTime>
+    pub end: Option<ClockTime>
+}
+
+/// Zero-allocation parsed `Range` header value (`Npt`, `Smpte`, `Clock`, or `Other`).
+@derive(Copy)
+pub enum RangeView {
+    Npt(NptRange)
+    Smpte(SmpteRange)
+    Clock(ClockRange)
+    Other([u8])
+}
+
+priv fn parse_nanos_fraction(frac: [u8], base_off: u64) -> u32 fails { RtspError } {
+    let digits: u64 = frac.len()
+    if digits == 0u64 || digits > 9u64 {
+        fail .InvalidRange { offset: base_off }
+    }
+    let .Some(v) = parse_u32_digits(frac) else {
+        fail .InvalidRange { offset: base_off }
+    }
+    let scale: u32 = 1u32
+    let rem: u64 = 9u64 - digits
+    while rem > 0u64 {
+        scale = scale * 10u32
+        rem -= 1u64
+    }
+    v * scale
+}
+
+priv fn parse_npt_time(raw: [u8], base_off: u64) -> NptTime fails { RtspError } {
+    if std.bytes.eq(raw, "now") {
+        return .Now
+    }
+    match find_byte(raw, 58u8) {
+        .None => {
+            match find_byte(raw, 46u8) {
+                .None => {
+                    let .Some(secs) = parse_u64_digits(raw) else {
+                        fail .InvalidRange { offset: base_off }
+                    }
+                    .Seconds { secs, nanos: .None }
+                },
+                .Some(dot) => {
+                    let .Some(secs) = parse_u64_digits(raw[0u64..dot]) else {
+                        fail .InvalidRange { offset: base_off }
+                    }
+                    let ns: u32 = parse_nanos_fraction(raw[dot + 1u64..raw.len()], base_off + dot + 1u64)?
+                    .Seconds { secs, nanos: .Some(ns) }
+                },
+            }
+        },
+        .Some(c1) => {
+            let .Some(hours) = parse_u64_digits(raw[0u64..c1]) else {
+                fail .InvalidRange { offset: base_off }
+            }
+            let after1: [u8] = raw[c1 + 1u64..raw.len()]
+            let .Some(c2) = find_byte(after1, 58u8) else {
+                fail .InvalidRange { offset: base_off + c1 }
+            }
+            let .Some(minutes) = parse_u8_digits(after1[0u64..c2]) else {
+                fail .InvalidRange { offset: base_off + c1 + 1u64 }
+            }
+            if minutes >= 60u8 {
+                fail .InvalidRange { offset: base_off + c1 + 1u64 }
+            }
+            let sec_raw: [u8] = after1[c2 + 1u64..after1.len()]
+            match find_byte(sec_raw, 46u8) {
+                .None => {
+                    let .Some(seconds) = parse_u8_digits(sec_raw) else {
+                        fail .InvalidRange { offset: base_off + c1 + 1u64 + c2 + 1u64 }
+                    }
+                    if seconds >= 60u8 {
+                        fail .InvalidRange { offset: base_off + c1 + 1u64 + c2 + 1u64 }
+                    }
+                    .Hms { hours, minutes, seconds, nanos: .None }
+                },
+                .Some(dot) => {
+                    let .Some(seconds) = parse_u8_digits(sec_raw[0u64..dot]) else {
+                        fail .InvalidRange { offset: base_off + c1 + 1u64 + c2 + 1u64 }
+                    }
+                    if seconds >= 60u8 {
+                        fail .InvalidRange { offset: base_off + c1 + 1u64 + c2 + 1u64 }
+                    }
+                    let ns: u32 = parse_nanos_fraction(
+                        sec_raw[dot + 1u64..sec_raw.len()],
+                        base_off + c1 + 1u64 + c2 + 1u64 + dot + 1u64,
+                    )?
+                    .Hms { hours, minutes, seconds, nanos: .Some(ns) }
+                },
+            }
+        },
+    }
+}
+
+priv fn parse_smpte_time(raw: [u8], kind: SmpteType, base_off: u64) -> SmpteTime fails { RtspError } {
+    let .Some(c1) = find_byte(raw, 58u8) else { fail .InvalidRange { offset: base_off } }
+    if c1 != 2u64 { fail .InvalidRange { offset: base_off } }
+    let .Some(hours) = parse_u8_digits(raw[0u64..c1]) else { fail .InvalidRange { offset: base_off } }
+
+    let r1: [u8] = raw[c1 + 1u64..raw.len()]
+    let .Some(c2) = find_byte(r1, 58u8) else { fail .InvalidRange { offset: base_off + c1 } }
+    if c2 != 2u64 { fail .InvalidRange { offset: base_off + c1 + 1u64 } }
+    let .Some(minutes) = parse_u8_digits(r1[0u64..c2]) else { fail .InvalidRange { offset: base_off + c1 + 1u64 } }
+    if minutes >= 60u8 { fail .InvalidRange { offset: base_off + c1 + 1u64 } }
+
+    let r2: [u8] = r1[c2 + 1u64..r1.len()]
+    let frames: Option<u8> = .None
+    let subframes: Option<u8> = .None
+    let sec_slice: [u8] = r2
+    match find_byte(r2, 58u8) {
+        .Some(c3) => {
+            sec_slice = r2[0u64..c3]
+            let fr_raw: [u8] = r2[c3 + 1u64..r2.len()]
+            let fr_num_raw: [u8] = fr_raw
+            match find_byte(fr_raw, 46u8) {
+                .Some(dot) => {
+                    fr_num_raw = fr_raw[0u64..dot]
+                    let sf_raw: [u8] = fr_raw[dot + 1u64..fr_raw.len()]
+                    if sf_raw.len() != 1u64 && sf_raw.len() != 2u64 {
+                        fail .InvalidRange { offset: base_off }
+                    }
+                    let .Some(sf) = parse_u8_digits(sf_raw) else {
+                        fail .InvalidRange { offset: base_off }
+                    }
+                    let sf_scaled: u8 = if sf_raw.len() == 1u64 { sf * 10u8 } else { sf }
+                    subframes = .Some(sf_scaled)
+                },
+                .None => (),
+            }
+            if fr_num_raw.len() != 2u64 { fail .InvalidRange { offset: base_off } }
+            let .Some(fr) = parse_u8_digits(fr_num_raw) else { fail .InvalidRange { offset: base_off } }
+            let max_fps: u8 = match kind {
+                .Smpte => 30u8,
+                .Smpte30Drop => 30u8,
+                .Smpte25 => 25u8,
+                .Other => 100u8,
+            }
+            if fr >= max_fps {
+                fail .InvalidRange { offset: base_off }
+            }
+            frames = .Some(fr)
+        },
+        .None => (),
+    }
+    if sec_slice.len() != 2u64 { fail .InvalidRange { offset: base_off } }
+    let .Some(seconds) = parse_u8_digits(sec_slice) else { fail .InvalidRange { offset: base_off } }
+    if seconds >= 60u8 { fail .InvalidRange { offset: base_off } }
+
+    SmpteTime { hours, minutes, seconds, frames, subframes }
+}
+
+priv fn is_leap_year(y: u32) -> bool {
+    (y % 4u32 == 0u32 && y % 100u32 != 0u32) || (y % 400u32 == 0u32)
+}
+
+priv fn days_in_month(y: u32, m: u32) -> u32 {
+    match m {
+        1u32 | 3u32 | 5u32 | 7u32 | 8u32 | 10u32 | 12u32 => 31u32,
+        4u32 | 6u32 | 9u32 | 11u32 => 30u32,
+        2u32 => if is_leap_year(y) { 29u32 } else { 28u32 },
+        _ => 0u32,
+    }
+}
+
+priv fn parse_clock_time(raw: [u8], base_off: u64) -> ClockTime fails { RtspError } {
+    // Format: YYYYMMDDTHHMMSS[.frac]Z
+    let .Some(tpos) = find_byte(raw, 84u8) else { fail .InvalidRange { offset: base_off } }
+    if tpos != 8u64 || raw.len() < 16u64 || raw[raw.len() - 1u64] != 90u8 {
+        fail .InvalidRange { offset: base_off }
+    }
+    let date_raw: [u8] = raw[0u64..8u64]
+    let time_part: [u8] = raw[9u64..raw.len() - 1u64]
+    let .Some(date) = parse_u32_digits(date_raw) else { fail .InvalidRange { offset: base_off } }
+
+    let year: u32 = date / 10000u32
+    let month: u32 = (date / 100u32) % 100u32
+    let day: u32 = date % 100u32
+    let max_day: u32 = days_in_month(year, month)
+    if month < 1u32 || month > 12u32 || day < 1u32 || day > max_day {
+        fail .InvalidRange { offset: base_off }
+    }
+
+    let time_raw: [u8] = time_part
+    let nanos: Option<u32> = .None
+    match find_byte(time_part, 46u8) {
+        .Some(dot) => {
+            time_raw = time_part[0u64..dot]
+            let ns: u32 = parse_nanos_fraction(
+                time_part[dot + 1u64..time_part.len()],
+                base_off + 9u64 + dot + 1u64,
+            )?
+            nanos = .Some(ns)
+        },
+        .None => (),
+    }
+    if time_raw.len() != 6u64 {
+        fail .InvalidRange { offset: base_off + 9u64 }
+    }
+    let .Some(time) = parse_u32_digits(time_raw) else {
+        fail .InvalidRange { offset: base_off + 9u64 }
+    }
+    let hh: u32 = time / 10000u32
+    let mm: u32 = (time / 100u32) % 100u32
+    let ss: u32 = time % 100u32
+    if hh >= 24u32 || mm >= 60u32 || ss >= 60u32 {
+        fail .InvalidRange { offset: base_off + 9u64 }
+    }
+
+    ClockTime { date, time, nanos }
+}
+
+/// Parse an RTSP `Range` header value (`npt=...`, `smpte=...`, `clock=...`, or extension)
+/// with zero heap allocations. Optional trailing `;time=<clock>` parameter is validated if present.
+pub fn RangeView.parse(raw: [u8]) -> RangeView fails { RtspError } {
+    let trimmed: [u8] = trim_ows(raw)
+    if trimmed.len() == 0u64 {
+        fail .InvalidRange { offset: 0u64 }
+    }
+    // Strip optional `;time=...` suffix (RFC 2326 §12.29)
+    let spec: [u8] = trimmed
+    match find_byte(trimmed, 59u8) {
+        .Some(semi) => {
+            spec = trim_ows(trimmed[0u64..semi])
+            let extra: [u8] = trim_ows(trimmed[semi + 1u64..trimmed.len()])
+            if extra.len() >= 5u64 && std.bytes.eq(extra[0u64..5u64], "time=") {
+                let _ = parse_clock_time(trim_ows(extra[5u64..extra.len()]), semi + 6u64)?
+            }
+        },
+        .None => (),
+    }
+
+    let eq_opt: Option<u64> = find_byte(spec, 61u8)
+    let unit: [u8] = match eq_opt {
+        .Some(eq) => spec[0u64..eq],
+        .None => spec,
+    }
+
+    if std.bytes.eq(unit, "npt") {
+        let .Some(eq) = eq_opt else { return .Npt(.Empty) }
+        let body: [u8] = spec[eq + 1u64..spec.len()]
+        if body.len() == 0u64 {
+            return .Npt(.Empty)
+        }
+        let .Some(dash) = find_byte(body, 45u8) else {
+            fail .InvalidRange { offset: eq + 1u64 }
+        }
+        let a_raw: [u8] = body[0u64..dash]
+        let b_raw: [u8] = body[dash + 1u64..body.len()]
+        if a_raw.len() == 0u64 && b_raw.len() == 0u64 {
+            fail .InvalidRange { offset: eq + 1u64 }
+        }
+        if a_raw.len() > 0u64 && b_raw.len() > 0u64 {
+            let s: NptTime = parse_npt_time(a_raw, eq + 1u64)?
+            let e: NptTime = parse_npt_time(b_raw, eq + 1u64 + dash + 1u64)?
+            return .Npt(.FromTo { start: s, end: e })
+        }
+        if a_raw.len() > 0u64 {
+            let s: NptTime = parse_npt_time(a_raw, eq + 1u64)?
+            return .Npt(.From(s))
+        }
+        let e: NptTime = parse_npt_time(b_raw, eq + 1u64 + dash + 1u64)?
+        return .Npt(.To(e))
+    }
+
+    if std.bytes.eq(unit, "clock") {
+        let .Some(eq) = eq_opt else {
+            return .Clock(ClockRange { start: .None, end: .None })
+        }
+        let body: [u8] = spec[eq + 1u64..spec.len()]
+        if body.len() == 0u64 {
+            return .Clock(ClockRange { start: .None, end: .None })
+        }
+        let .Some(dash) = find_byte(body, 45u8) else {
+            fail .InvalidRange { offset: eq + 1u64 }
+        }
+        let a_raw: [u8] = body[0u64..dash]
+        let b_raw: [u8] = body[dash + 1u64..body.len()]
+        if a_raw.len() == 0u64 && b_raw.len() == 0u64 {
+            fail .InvalidRange { offset: eq + 1u64 }
+        }
+        let start_t: Option<ClockTime> = if a_raw.len() > 0u64 {
+            .Some(parse_clock_time(a_raw, eq + 1u64)?)
+        } else {
+            .None
+        }
+        let end_t: Option<ClockTime> = if b_raw.len() > 0u64 {
+            .Some(parse_clock_time(b_raw, eq + 1u64 + dash + 1u64)?)
+        } else {
+            .None
+        }
+        return .Clock(ClockRange { start: start_t, end: end_t })
+    }
+
+    if unit.len() >= 5u64 && std.bytes.eq(unit[0u64..5u64], "smpte") {
+        let kind: SmpteType = if unit.len() == 5u64 {
+            .Smpte
+        } else if std.bytes.eq(unit, "smpte-30-drop") {
+            .Smpte30Drop
+        } else if std.bytes.eq(unit, "smpte-25") {
+            .Smpte25
+        } else {
+            .Other
+        }
+        let .Some(eq) = eq_opt else {
+            return .Smpte(SmpteRange { kind, start: .None, end: .None })
+        }
+        let body: [u8] = spec[eq + 1u64..spec.len()]
+        if body.len() == 0u64 {
+            return .Smpte(SmpteRange { kind, start: .None, end: .None })
+        }
+        let .Some(dash) = find_byte(body, 45u8) else {
+            fail .InvalidRange { offset: eq + 1u64 }
+        }
+        let a_raw: [u8] = body[0u64..dash]
+        let b_raw: [u8] = body[dash + 1u64..body.len()]
+        if a_raw.len() == 0u64 && b_raw.len() == 0u64 {
+            fail .InvalidRange { offset: eq + 1u64 }
+        }
+        let start_t: Option<SmpteTime> = if a_raw.len() > 0u64 {
+            .Some(parse_smpte_time(a_raw, kind, eq + 1u64)?)
+        } else {
+            .None
+        }
+        let end_t: Option<SmpteTime> = if b_raw.len() > 0u64 {
+            .Some(parse_smpte_time(b_raw, kind, eq + 1u64 + dash + 1u64)?)
+        } else {
+            .None
+        }
+        return .Smpte(SmpteRange { kind, start: start_t, end: end_t })
+    }
+
+    .Other(spec)
+}
+
+// ---------------------------------------------------------------------------
+// RtpInfoIter & RtpInfoView (RFC 2326 §12.33 / RFC 7826 §18.45)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation view of one `RTP-Info` entry (supports both RTSP 1.0 and RTSP 2.0 forms).
+@derive(Copy)
+pub struct RtpInfoView {
+    /// Stream URL slice (surrounding quotes stripped if quoted).
+    pub url: [u8]
+    /// Optional first RTP sequence number (`seq=<u16>`).
+    pub seq: Option<u16>
+    /// Optional initial RTP timestamp (`rtptime=<u32>`).
+    pub rtptime: Option<u32>
+    /// Optional RTSP 2.0 SSRC (`ssrc=8HEX`).
+    pub ssrc: Option<u32>
+}
+
+/// Zero-allocation `@derive(Copy)` iterator over comma-separated `RTP-Info` entries.
+@derive(Copy)
+pub struct RtpInfoIter {
+    priv data: [u8]
+    priv pos: u64
+    priv done: bool
+}
+
+/// Create an `RtpInfoIter` over the value of an `RTP-Info` header.
+@inline(always)
+pub fn RtpInfoIter.new(data: [u8]) -> RtpInfoIter {
+    RtpInfoIter { data, pos: 0u64, done: false }
+}
+
+priv fn strip_quotes(raw: [u8]) -> [u8] {
+    let n: u64 = raw.len()
+    if n >= 2u64 && raw[0u64] == 34u8 && raw[n - 1u64] == 34u8 {
+        raw[1u64..n - 1u64]
+    } else {
+        raw
+    }
+}
+
+priv fn parse_rtp_info_entry(seg: [u8], base_off: u64) -> RtpInfoView fails { RtspError } {
+    let trimmed: [u8] = trim_ows(seg)
+    let n: u64 = trimmed.len()
+    if n == 0u64 {
+        fail .InvalidRtpInfo { offset: base_off }
+    }
+    let url: Option<[u8]> = .None
+    let seq: Option<u16> = .None
+    let rtptime: Option<u32> = .None
+    let ssrc: Option<u32> = .None
+
+    // Detect RTSP 2.0 form: `url="..." ssrc=XXXXXXXX:seq=...;rtptime=...`
+    let p: u64 = 0u64
+    let is_v2: bool = false
+    if n >= 5u64 && std.bytes.eq(trimmed[0u64..4u64], "url=") && trimmed[4u64] == 34u8 {
+        // Scan end of quoted url
+        let q: u64 = 5u64
+        while q < n && trimmed[q] != 34u8 {
+            if trimmed[q] == 92u8 && q + 1u64 < n {
+                q += 2u64
+            } else {
+                q += 1u64
+            }
+        }
+        if q >= n {
+            fail .InvalidRtpInfo { offset: base_off }
+        }
+        let after_q: [u8] = trim_ows(trimmed[q + 1u64..n])
+        if after_q.len() >= 5u64 && std.bytes.eq(after_q[0u64..5u64], "ssrc=") {
+            is_v2 = true
+            url = .Some(trimmed[5u64..q])
+            let ssrc_rest: [u8] = after_q[5u64..after_q.len()]
+            if ssrc_rest.len() < 8u64 {
+                fail .InvalidRtpInfo { offset: base_off + q + 1u64 }
+            }
+            let .Some(sv) = parse_hex_u32_8(ssrc_rest[0u64..8u64]) else {
+                fail .InvalidRtpInfo { offset: base_off + q + 1u64 }
+            }
+            ssrc = .Some(sv)
+            let params_rest: [u8] = trim_ows(ssrc_rest[8u64..ssrc_rest.len()])
+            if params_rest.len() > 0u64 {
+                if params_rest[0u64] != 58u8 {
+                    fail .InvalidRtpInfo { offset: base_off + q + 9u64 }
+                }
+                let pp: u64 = 1u64
+                let pn: u64 = params_rest.len()
+                while pp < pn {
+                    let s0: u64 = pp
+                    while pp < pn && params_rest[pp] != 59u8 {
+                        pp += 1u64
+                    }
+                    let kv: [u8] = trim_ows(params_rest[s0..pp])
+                    if kv.len() > 0u64 {
+                        match find_byte(kv, 61u8) {
+                            .Some(eq) => {
+                                let k: [u8] = trim_ows(kv[0u64..eq])
+                                let v: [u8] = trim_ows(kv[eq + 1u64..kv.len()])
+                                if std.bytes.eq(k, "seq") {
+                                    let .Some(sv2) = parse_u16_digits(v) else {
+                                        fail .InvalidRtpInfo { offset: base_off }
+                                    }
+                                    seq = .Some(sv2)
+                                } else if std.bytes.eq(k, "rtptime") {
+                                    let .Some(rt) = parse_u32_digits(v) else {
+                                        fail .InvalidRtpInfo { offset: base_off }
+                                    }
+                                    rtptime = .Some(rt)
+                                }
+                            },
+                            .None => (),
+                        }
+                    }
+                    if pp < pn {
+                        pp += 1u64
+                    }
+                }
+            }
+        }
+    }
+
+    if !is_v2 {
+        // RTSP 1.0 form: `url=...;seq=...;rtptime=...`
+        while p < n {
+            let s0: u64 = p
+            let in_q: bool = false
+            while p < n {
+                let b: u8 = trimmed[p]
+                if in_q {
+                    if b == 92u8 && p + 1u64 < n {
+                        p += 2u64
+                    } else if b == 34u8 {
+                        in_q = false
+                        p += 1u64
+                    } else {
+                        p += 1u64
+                    }
+                } else if b == 34u8 {
+                    in_q = true
+                    p += 1u64
+                } else if b == 59u8 {
+                    break
+                } else {
+                    p += 1u64
+                }
+            }
+            if in_q {
+                fail .InvalidRtpInfo { offset: base_off + s0 }
+            }
+            let kv: [u8] = trim_ows(trimmed[s0..p])
+            if kv.len() > 0u64 {
+                let .Some(eq) = find_byte(kv, 61u8) else {
+                    fail .InvalidRtpInfo { offset: base_off + s0 }
+                }
+                let k: [u8] = trim_ows(kv[0u64..eq])
+                let v: [u8] = trim_ows(kv[eq + 1u64..kv.len()])
+                if std.bytes.eq(k, "url") {
+                    let u: [u8] = strip_quotes(v)
+                    if u.len() == 0u64 {
+                        fail .InvalidRtpInfo { offset: base_off + s0 }
+                    }
+                    url = .Some(u)
+                } else if std.bytes.eq(k, "seq") {
+                    let .Some(sv) = parse_u16_digits(v) else {
+                        fail .InvalidRtpInfo { offset: base_off + s0 }
+                    }
+                    seq = .Some(sv)
+                } else if std.bytes.eq(k, "rtptime") {
+                    let .Some(rt) = parse_u32_digits(v) else {
+                        fail .InvalidRtpInfo { offset: base_off + s0 }
+                    }
+                    rtptime = .Some(rt)
+                } else if std.bytes.eq(k, "ssrc") {
+                    let .Some(sv) = parse_hex_u32_8(v) else {
+                        fail .InvalidRtpInfo { offset: base_off + s0 }
+                    }
+                    ssrc = .Some(sv)
+                }
+            }
+            if p < n && trimmed[p] == 59u8 {
+                p += 1u64
+            }
+        }
+    }
+
+    let .Some(u_final) = url else {
+        fail .InvalidRtpInfo { offset: base_off }
+    }
+    RtpInfoView { url: u_final, seq, rtptime, ssrc }
+}
+
+/// Yield the next parsed `RtpInfoView`, or `.None` when complete.
+pub fn RtpInfoIter.next(mut it: RtpInfoIter) -> Option<RtpInfoView> fails { RtspError } {
+    if it.done {
+        return .None
+    }
+    let n: u64 = it.data.len()
+    let p: u64 = it.pos
+    while p < n && is_ows_byte(it.data[p]) {
+        p += 1u64
+    }
+    if p >= n {
+        it.done = true
+        return .None
+    }
+    let start: u64 = p
+    let in_q: bool = false
+    while p < n {
+        let b: u8 = it.data[p]
+        if in_q {
+            if b == 92u8 && p + 1u64 < n {
+                p += 2u64
+            } else if b == 34u8 {
+                in_q = false
+                p += 1u64
+            } else {
+                p += 1u64
+            }
+        } else if b == 34u8 {
+            in_q = true
+            p += 1u64
+        } else if b == 44u8 {
+            break
+        } else {
+            p += 1u64
+        }
+    }
+    if in_q {
+        it.done = true
+        fail .InvalidRtpInfo { offset: start }
+    }
+    let seg: [u8] = it.data[start..p]
+    if p < n && it.data[p] == 44u8 {
+        it.pos = p + 1u64
+    } else {
+        it.pos = n
+        it.done = true
+    }
+    .Some(parse_rtp_info_entry(seg, start)?)
+}
+
+// ---------------------------------------------------------------------------
+// PublicIter (RFC 2326 §12.28 / RFC 7826 §18.39: Public / Allow method list)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation `@derive(Copy)` view of a method token inside `Public` / `Allow`.
+@derive(Copy)
+pub struct MethodTokenView {
+    pub method: Method
+    pub raw: [u8]
+}
+
+/// Zero-allocation `@derive(Copy)` iterator over comma-separated method names in `Public` / `Allow`.
+@derive(Copy)
+pub struct PublicIter {
+    priv data: [u8]
+    priv pos: u64
+}
+
+/// Create a `PublicIter` over a `Public` or `Allow` header value.
+@inline(always)
+pub fn PublicIter.new(data: [u8]) -> PublicIter {
+    PublicIter { data, pos: 0u64 }
+}
+
+/// Yield the next `MethodTokenView`, or `.None` when complete.
+pub fn PublicIter.next(mut it: PublicIter) -> Option<MethodTokenView> {
+    let n: u64 = it.data.len()
+    let p: u64 = it.pos
+    while p < n && (is_ows_byte(it.data[p]) || it.data[p] == 44u8) {
+        p += 1u64
+    }
+    if p >= n {
+        it.pos = n
+        return .None
+    }
+    let start: u64 = p
+    while p < n && it.data[p] != 44u8 {
+        p += 1u64
+    }
+    let tok: [u8] = trim_ows(it.data[start..p])
+    it.pos = if p < n { p + 1u64 } else { n }
+    if tok.len() == 0u64 {
+        return .None
+    }
+    .Some(MethodTokenView {
+        method: Method.from_bytes(tok),
+        raw: tok,
+    })
+}

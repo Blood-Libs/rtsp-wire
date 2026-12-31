@@ -1,0 +1,401 @@
+/// Comprehensive zero-allocation typed header parser tests for `rtsp_wire`:
+/// `CSeq`, `SessionView`, `TransportIter` / `TransportView`, `RangeView` (`npt`, `smpte`, `clock`),
+/// `RtpInfoIter` / `RtpInfoView`, and `PublicIter`.
+namespace rtsp_wire
+
+test "cseq_valid_and_invalid" {
+    assert CSeq.parse("0")?.value == 0u32
+    assert CSeq.parse("1")?.value == 1u32
+    assert CSeq.parse("  999999  ")?.value == 999999u32
+    assert CSeq.parse("4294967295")?.value == 4294967295u32
+
+    let bad: [str; 6] = ["", "+1", "-1", "4294967296", "0x1", "1e2"]
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let failed: bool = false
+        let _ = CSeq.parse(bad[i]) catch {
+            RtspError.InvalidCSeq => {
+                failed = true
+                CSeq { value: 0u32 }
+            },
+            _ => {
+                assert false
+                CSeq { value: 0u32 }
+            },
+        }
+        assert failed
+        i += 1u64
+    }
+}
+
+test "session_view_strict_loose_and_invalid" {
+    let s1: SessionView = SessionView.parse("12345678")?
+    assert std.bytes.eq(s1.id, "12345678")
+    assert s1.timeout is .None
+
+    let s2: SessionView = SessionView.parse("abcDEF-01_23;timeout=60")?
+    assert std.bytes.eq(s2.id, "abcDEF-01_23")
+    assert s2.timeout == .Some(60u32)
+
+    let s3: SessionView = SessionView.parse("  sess99 ; extra ; timeout=600 ; tail ")?
+    assert std.bytes.eq(s3.id, "sess99")
+    assert s3.timeout == .Some(600u32)
+
+    let bad: [str; 5] = [
+        "",
+        ";timeout=60",
+        "12345678;timeout=abc",
+        "12345678;timeout=-1",
+        "12345678;timeout=999999999999",
+    ]
+    let i: u64 = 0u64
+    while i < 5u64 {
+        let failed: bool = false
+        let _ = SessionView.parse(bad[i]) catch {
+            RtspError.InvalidSession => {
+                failed = true
+                SessionView { id: [], timeout: .None }
+            },
+            _ => {
+                assert false
+                SessionView { id: [], timeout: .None }
+            },
+        }
+        assert failed
+        i += 1u64
+    }
+}
+
+test "transport_tcp_interleaved_and_udp_unicast" {
+    let t1: TransportView = TransportView.parse_one("RTP/AVP/TCP;unicast;interleaved=0-1;ssrc=DEADBEEF;mode=\"PLAY\"")?
+    assert t1.is_rtp()
+    assert std.bytes.eq(t1.spec_raw(), "RTP/AVP/TCP")
+    assert t1.profile == .Avp
+    assert t1.lower_transport == .Some(.Tcp)
+    assert t1.unicast()
+    assert !t1.multicast()
+    assert t1.interleaved() == .Some((0u8, 1u8))
+    assert !t1.interleaved_single()
+    assert t1.ssrc() == .Some(0xDEAD_BEEFu32)
+    assert t1.mode == .Play
+
+    // Single interleaved channel
+    let t2: TransportView = TransportView.parse_one("RTP/AVP/TCP;unicast;interleaved=4")?
+    assert t2.interleaved() == .Some((4u8, 4u8))
+    assert t2.interleaved_single()
+
+    // UDP unicast with client_port, server_port, destination, source
+    let t3: TransportView = TransportView.parse_one(
+        "RTP/AVP;unicast;destination=10.0.0.5;source=10.0.0.1;client_port=5000-5001;server_port=6000-6001;ssrc=01234567"
+    )?
+    assert t3.is_rtp()
+    assert t3.profile == .Avp
+    assert t3.lower_transport is .None
+    assert t3.unicast()
+    assert t3.client_port() == .Some((5000u16, 5001u16))
+    assert t3.server_port() == .Some((6000u16, 6001u16))
+    assert t3.ssrc() == .Some(0x0123_4567u32)
+    let .Some(dest) = t3.destination() else { assert false; return }
+    assert std.bytes.eq(dest, "10.0.0.5")
+    let .Some(src) = t3.source() else { assert false; return }
+    assert std.bytes.eq(src, "10.0.0.1")
+}
+
+test "transport_multicast_rtsp2_and_comma_separated_iter" {
+    let hdr: [u8] = "RTP/AVP/UDP;multicast;destination=239.255.1.1;port=5004-5005;ttl=16;layers=3;RTCP-mux, RTP/SAVPF/TCP;unicast;interleaved=2-3;mode=\"PLAY,RECORD\";append;ssrc=11223344/55667788"
+    let it: TransportIter = TransportIter.new(hdr)
+
+    let .Some(t1) = it.next()? else { assert false; return }
+    assert t1.profile == .Avp
+    assert t1.lower_transport == .Some(.Udp)
+    assert t1.multicast()
+    assert t1.port() == .Some((5004u16, 5005u16))
+    assert t1.ttl() == .Some(16u8)
+    assert t1.layers() == .Some(3u32)
+    assert t1.rtcp_mux()
+    assert !t1.append()
+
+    let .Some(t2) = it.next()? else { assert false; return }
+    assert t2.profile == .SAvpF
+    assert t2.lower_transport == .Some(.Tcp)
+    assert t2.unicast()
+    assert t2.interleaved() == .Some((2u8, 3u8))
+    assert t2.mode == .PlayAndRecord
+    assert t2.append()
+    assert t2.ssrc() == .Some(0x1122_3344u32)
+
+    assert it.next()? is .None
+}
+
+test "transport_invalid_cases" {
+    let bad: [str; 6] = [
+        "",
+        "RTP/AVP/TCP;interleaved=300-301",
+        "RTP/AVP;client_port=70000-70001",
+        "RTP/AVP;ssrc=1234",
+        "RTP/AVP;mode=\"PLAY",
+        "RTP/AVP;ttl=999",
+    ]
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let failed: bool = false
+        let _ = TransportView.parse_one(bad[i]) catch {
+            RtspError.InvalidTransport { .. } => {
+                failed = true
+                TransportView.parse_one("RTP/AVP")?
+            },
+            _ => {
+                assert false
+                TransportView.parse_one("RTP/AVP")?
+            },
+        }
+        assert failed
+        i += 1u64
+    }
+}
+
+test "range_npt_smpte_clock_and_errors" {
+    // NPT ranges
+    match RangeView.parse("npt=0.000-120.500")? {
+        .Npt(.FromTo { start, end }) => {
+            assert start == .Seconds { secs: 0u64, nanos: .Some(0u32) }
+            assert end == .Seconds { secs: 120u64, nanos: .Some(500_000_000u32) }
+        },
+        _ => assert false,
+    }
+    match RangeView.parse("npt=now-")? {
+        .Npt(.From(.Now)) => (),
+        _ => assert false,
+    }
+    match RangeView.parse("npt=-45.25")? {
+        .Npt(.To(.Seconds { secs: 45u64, nanos: .Some(250_000_000u32) })) => (),
+        _ => assert false,
+    }
+    match RangeView.parse("npt=1:05:30.5-2:00:00;time=20261231T052911Z")? {
+        .Npt(.FromTo { start, end }) => {
+            assert start == .Hms { hours: 1u64, minutes: 5u8, seconds: 30u8, nanos: .Some(500_000_000u32) }
+            assert end == .Hms { hours: 2u64, minutes: 0u8, seconds: 0u8, nanos: .None }
+        },
+        _ => assert false,
+    }
+    match RangeView.parse("npt")? {
+        .Npt(.Empty) => (),
+        _ => assert false,
+    }
+
+    // SMPTE ranges
+    match RangeView.parse("smpte=00:10:20:15-00:20:00:29.5")? {
+        .Smpte(sr) => {
+            assert sr.kind == .Smpte
+            assert sr.start == .Some(SmpteTime { hours: 0u8, minutes: 10u8, seconds: 20u8, frames: .Some(15u8), subframes: .None })
+            assert sr.end == .Some(SmpteTime { hours: 0u8, minutes: 20u8, seconds: 0u8, frames: .Some(29u8), subframes: .Some(50u8) })
+        },
+        _ => assert false,
+    }
+    match RangeView.parse("smpte-25=01:02:03:24-")? {
+        .Smpte(sr) => {
+            assert sr.kind == .Smpte25
+            assert sr.end is .None
+        },
+        _ => assert false,
+    }
+
+    // Clock UTC ranges (including leap year 2024-02-29)
+    match RangeView.parse("clock=20240229T235959.125Z-20240301T000000Z")? {
+        .Clock(cr) => {
+            assert cr.start == .Some(ClockTime { date: 20240229u32, time: 235959u32, nanos: .Some(125_000_000u32) })
+            assert cr.end == .Some(ClockTime { date: 20240301u32, time: 0u32, nanos: .None })
+        },
+        _ => assert false,
+    }
+
+    // Extension range
+    match RangeView.parse("x-frame=100-200")? {
+        .Other(raw) => assert std.bytes.eq(raw, "x-frame=100-200"),
+        _ => assert false,
+    }
+
+    // Invalid ranges: non-leap Feb 29, out-of-range minutes, SMPTE frame >= 25, empty dash
+    let bad: [str; 5] = [
+        "npt=-",
+        "npt=0:60:00-",
+        "smpte-25=00:00:00:25-",
+        "clock=20250229T000000Z-",
+        "clock=20261231T240000Z-",
+    ]
+    let i: u64 = 0u64
+    while i < 5u64 {
+        let failed: bool = false
+        let _ = RangeView.parse(bad[i]) catch {
+            RtspError.InvalidRange { .. } => {
+                failed = true
+                .Npt(.Empty)
+            },
+            _ => {
+                assert false
+                .Npt(.Empty)
+            },
+        }
+        assert failed
+        i += 1u64
+    }
+}
+
+test "rtp_info_v1_v2_and_public_iter" {
+    let v1: [u8] = "url=rtsp://cam.local/live/track0;seq=45102;rtptime=12345678, url=\"rtsp://cam.local/live/track1\";seq=30211;rtptime=2951000"
+    let it1: RtpInfoIter = RtpInfoIter.new(v1)
+    let .Some(e0) = it1.next()? else { assert false; return }
+    assert std.bytes.eq(e0.url, "rtsp://cam.local/live/track0")
+    assert e0.seq == .Some(45102u16)
+    assert e0.rtptime == .Some(12345678u32)
+    assert e0.ssrc is .None
+
+    let .Some(e1) = it1.next()? else { assert false; return }
+    assert std.bytes.eq(e1.url, "rtsp://cam.local/live/track1")
+    assert e1.seq == .Some(30211u16)
+    assert e1.rtptime == .Some(2951000u32)
+    assert it1.next()? is .None
+
+    // RTSP 2.0 RTP-Info
+    let v2: [u8] = "url=\"rtsp://cam.local/live/track0\" ssrc=0A1B2C3D:seq=1024;rtptime=90000"
+    let it2: RtpInfoIter = RtpInfoIter.new(v2)
+    let .Some(e2) = it2.next()? else { assert false; return }
+    assert std.bytes.eq(e2.url, "rtsp://cam.local/live/track0")
+    assert e2.ssrc == .Some(0x0A1B_2C3Du32)
+    assert e2.seq == .Some(1024u16)
+    assert e2.rtptime == .Some(90000u32)
+    assert it2.next()? is .None
+
+    // PublicIter
+    let pit: PublicIter = PublicIter.new("OPTIONS, DESCRIBE, SETUP, PLAY, PAUSE, TEARDOWN, X_CUSTOM")
+    let count: u64 = 0u64
+    let saw_custom: bool = false
+    loop {
+        let .Some(mt) = pit.next() else { break }
+        count += 1u64
+        if mt.method == .Extension && std.bytes.eq(mt.raw, "X_CUSTOM") {
+            saw_custom = true
+        }
+    }
+    assert count == 7u64
+    assert saw_custom
+}
+
+test "transport_other_protocol_profiles_and_single_ports" {
+    let t_other: TransportView = TransportView.parse_one("MP2T/H2221/UDP;unicast;client_port=4000;server_port=5000")?
+    assert !t_other.is_rtp()
+    assert std.bytes.eq(t_other.spec_raw(), "MP2T/H2221/UDP")
+    assert t_other.client_port() == .Some((4000u16, 4000u16))
+    assert t_other.client_port_single()
+    assert t_other.server_port() == .Some((5000u16, 5000u16))
+    assert t_other.server_port_single()
+
+    let t_avpf: TransportView = TransportView.parse_one("RTP/AVPF/UDP;unicast")?
+    assert t_avpf.profile == .AvpF
+    assert std.bytes.eq(t_avpf.profile.as_str(), "AVPF")
+
+    let t_savp: TransportView = TransportView.parse_one("RTP/SAVP/TCP;unicast;interleaved=6-7")?
+    assert t_savp.profile == .SAvp
+    assert t_savp.lower_transport == .Some(.Tcp)
+    assert t_savp.interleaved() == .Some((6u8, 7u8))
+}
+
+test "transport_rtsp2_dest_src_addr_and_extension_params" {
+    let t: TransportView = TransportView.parse_one(
+        "RTP/AVP/TCP;unicast;dest_addr=\":5000\"/\":5001\";src_addr=\"192.0.2.1:6000\";setup=active;connection=new;x-vendor=ok"
+    )?
+    assert t.is_rtp()
+    assert t.unicast()
+    let .Some(dst) = t.destination() else { assert false; return }
+    assert std.bytes.eq(dst, "\":5000\"/\":5001\"")
+    let .Some(src) = t.source() else { assert false; return }
+    assert std.bytes.eq(src, "\"192.0.2.1:6000\"")
+}
+
+test "range_smpte_30_drop_and_clock_leap_year_boundaries" {
+    match RangeView.parse("smpte-30-drop=-00:05:00")? {
+        .Smpte(sr) => {
+            assert sr.kind == .Smpte30Drop
+            assert sr.start is .None
+            assert sr.end == .Some(SmpteTime { hours: 0u8, minutes: 5u8, seconds: 0u8, frames: .None, subframes: .None })
+        },
+        _ => assert false,
+    }
+
+    // Century leap year 2000-02-29 is valid; 1900-02-29 is NOT a leap year
+    match RangeView.parse("clock=20000229T120000.123456789Z-")? {
+        .Clock(cr) => {
+            assert cr.start == .Some(ClockTime { date: 20000229u32, time: 120000u32, nanos: .Some(123_456_789u32) })
+            assert cr.end is .None
+        },
+        _ => assert false,
+    }
+    match RangeView.parse("clock")? {
+        .Clock(cr) => {
+            assert cr.start is .None
+            assert cr.end is .None
+        },
+        _ => assert false,
+    }
+
+    let failed_1900: bool = false
+    let _ = RangeView.parse("clock=19000229T000000Z-") catch {
+        RtspError.InvalidRange { .. } => {
+            failed_1900 = true
+            .Npt(.Empty)
+        },
+        _ => {
+            assert false
+            .Npt(.Empty)
+        },
+    }
+    assert failed_1900
+}
+
+test "rtp_info_minimal_url_and_invalid_entries" {
+    let it: RtpInfoIter = RtpInfoIter.new("url=rtsp://cam.local/v")
+    let .Some(e) = it.next()? else { assert false; return }
+    assert std.bytes.eq(e.url, "rtsp://cam.local/v")
+    assert e.seq is .None
+    assert e.rtptime is .None
+    assert it.next()? is .None
+
+    let bad: [str; 4] = [
+        "seq=10;rtptime=20",
+        "url=rtsp://cam/v;seq=70000",
+        "url=\"rtsp://cam/v\" ssrc=ZZZZZZZZ:seq=1",
+        "url=\"unterminated",
+    ]
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let failed: bool = false
+        let bit: RtpInfoIter = RtpInfoIter.new(bad[i])
+        let _ = bit.next() catch {
+            RtspError.InvalidRtpInfo { .. } => {
+                failed = true
+                .None
+            },
+            _ => {
+                assert false
+                .None
+            },
+        }
+        assert failed
+        i += 1u64
+    }
+}
+
+test "public_iter_empty_and_all_twelve_standard_methods" {
+    let empty_it: PublicIter = PublicIter.new("  , , ")
+    assert empty_it.next() is .None
+
+    let all: [u8] = "DESCRIBE, ANNOUNCE, GET_PARAMETER, OPTIONS, PAUSE, PLAY, PLAY_NOTIFY, RECORD, REDIRECT, SETUP, SET_PARAMETER, TEARDOWN"
+    let it: PublicIter = PublicIter.new(all)
+    let count: u64 = 0u64
+    loop {
+        let .Some(mt) = it.next() else { break }
+        assert mt.method != .Extension
+        count += 1u64
+    }
+    assert count == 12u64
+}

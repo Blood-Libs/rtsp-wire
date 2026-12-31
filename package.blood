@@ -1,0 +1,13 @@
+/// Pure Blood zero-allocation streaming wire codec for RTSP 1.0 (RFC 2326) and
+/// RTSP 2.0 (RFC 7826), including Request/Response text framing, RFC 2326 §10.12 /
+/// RFC 7826 §14 interleaved binary `$` framing (`0x24 <ch:u8> <len:u16_be>`),
+/// zero-alloc typed header parsers (`CSeq`, `Session`, `Transport`, `Range`,
+/// `RTP-Info`, `Public`), and canonical serializers.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "rtsp_wire"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

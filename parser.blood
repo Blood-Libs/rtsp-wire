@@ -1,0 +1,828 @@
+/// Zero-allocation streaming RTSP 1.0 / 2.0 wire parser (`parse_message`, `MessageView`,
+/// `RequestView`, `ResponseView`, `DataView`, `HeaderIter`, and `MessageStreamIter`).
+///
+/// Every view and iterator is `@derive(Copy)` (`<= 64` bytes, single cache line) over `[u8]`
+/// and executes in **0 heap allocations** (`@budget(max_heap_allocs: 0)` proven).
+namespace rtsp_wire
+
+// ---------------------------------------------------------------------------
+// Message Views (@derive(Copy), <= 64 bytes, zero-alloc slices over wire buffer)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation view of an interleaved binary `$` data frame (RFC 2326 §10.12 / RFC 7826 §14).
+/// Wire format: `0x24 ('$') <channel_id:u8> <length:u16_be> <payload[length]>`.
+@derive(Copy)
+pub struct DataView {
+    /// Interleaved channel identifier (`0..=255`; conventionally even = RTP, odd = RTCP).
+    pub channel_id: u8
+    /// Raw RTP/RTCP binary payload bytes (`0..=65535` bytes).
+    pub payload: [u8]
+}
+
+/// Zero-allocation cache-line-sized view of a parsed RTSP request (`<METHOD> <URI> RTSP/<1|2>.0\r\n...`).
+@derive(Copy)
+pub struct RequestView {
+    /// Classified standard RTSP method (or `.Extension`).
+    pub method: Method
+    /// Protocol version (`V1_0` or `V2_0`).
+    pub version: Version
+    priv wire: [u8]
+    priv method_len: u32
+    priv uri_start: u32
+    priv uri_end: u32
+    priv hdrs_start: u32
+    priv hdrs_end: u32
+    priv body_start: u32
+}
+
+/// Zero-allocation cache-line-sized view of a parsed RTSP response (`RTSP/<1|2>.0 <STATUS> <REASON>\r\n...`).
+@derive(Copy)
+pub struct ResponseView {
+    /// Protocol version (`V1_0` or `V2_0`).
+    pub version: Version
+    /// Numeric 3-digit RTSP status code.
+    pub status: StatusCode
+    priv wire: [u8]
+    priv reason_start: u32
+    priv reason_end: u32
+    priv hdrs_start: u32
+    priv hdrs_end: u32
+    priv body_start: u32
+}
+
+/// Zero-allocation tagged union of any RTSP wire message (`Request`, `Response`, or interleaved `Data`).
+@derive(Copy)
+pub enum MessageView {
+    Request(RequestView)
+    Response(ResponseView)
+    Data(DataView)
+}
+
+/// Incremental TCP/stream framing outcome returned by `parse_message`.
+@derive(Copy)
+pub enum ParseStatus {
+    /// A full, validated message was parsed using `consumed` bytes from the start of the buffer.
+    Complete { pub message: MessageView, pub consumed: u64 }
+    /// More bytes are required before a complete message can be framed (`needed == 0` if unknown).
+    Incomplete { pub needed: u64 }
+    /// Unrecoverable syntax or protocol violation at the start of the buffer.
+    Invalid(RtspError)
+}
+
+// ---------------------------------------------------------------------------
+// HeaderView & HeaderIter (Zero-Alloc @derive(Copy) Header Block Scanner)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation view of a single `Name: Value` header inside `headers_raw`.
+@derive(Copy)
+pub struct HeaderView {
+    /// Exact header field name bytes (preserved wire casing, validated token).
+    pub name: [u8]
+    /// Trimmed header field value bytes (may contain `\r\n[ \t]+` if `has_obs_fold` is true).
+    pub value: [u8]
+    /// Byte offset of `value` inside the parent `headers_raw` slice.
+    pub value_start: u64
+    /// True iff this header spanned multiple lines via RFC 2326/7826 `obs-fold`.
+    pub has_obs_fold: bool
+}
+
+/// Classify `h.name` into a canonical `HeaderName` enum variant (zero allocations).
+@inline(always)
+pub fn HeaderView.kind(h: HeaderView) -> HeaderName {
+    HeaderName.from_bytes(h.name)
+}
+
+/// Unfold an `obs-fold` header value by replacing every `\r\n[ \t]+` sequence with a single space (`0x20`).
+pub fn unfold_header_value(raw: [u8]) -> Vec<u8> {
+    let n: u64 = raw.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        if i + 2u64 <= n && raw[i] == 13u8 && raw[i + 1u64] == 10u8 {
+            i += 2u64
+            while i < n && is_ows_byte(raw[i]) {
+                i += 1u64
+            }
+            if i < n {
+                out.push_byte(32u8)
+            }
+        } else {
+            out.push_byte(raw[i])
+            i += 1u64
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Zero-allocation `@derive(Copy)` iterator over `(name, value)` pairs in a validated `headers_raw` block.
+@derive(Copy)
+pub struct HeaderIter {
+    priv raw: [u8]
+    priv pos: u64
+}
+
+/// Create a zero-allocation `HeaderIter` over `headers_raw`.
+@inline(always)
+pub fn HeaderIter.new(headers_raw: [u8]) -> HeaderIter {
+    HeaderIter { raw: headers_raw, pos: 0u64 }
+}
+
+/// Yield the next `HeaderView` (handling OWS trimming and `obs-fold` continuation lines), or `.None`.
+@inline
+pub fn HeaderIter.next(mut it: HeaderIter) -> Option<HeaderView> {
+    let n: u64 = it.raw.len()
+    let p: u64 = it.pos
+    if p >= n {
+        return .None
+    }
+
+    // Scan header name up to ':'
+    let name_start: u64 = p
+    while p < n && it.raw[p] != 58u8 {
+        p += 1u64
+    }
+    if p >= n {
+        it.pos = n
+        return .None
+    }
+    let name: [u8] = it.raw[name_start..p]
+    p += 1u64
+
+    // Skip OWS after ':'
+    while p < n && is_ows_byte(it.raw[p]) {
+        p += 1u64
+    }
+    let val_start: u64 = p
+    let folded: bool = false
+
+    // Scan value across any obs-fold continuations (`\r\n` followed by SP/HTAB)
+    while p < n {
+        if it.raw[p] == 13u8 && p + 1u64 < n && it.raw[p + 1u64] == 10u8 {
+            if p + 2u64 < n && is_ows_byte(it.raw[p + 2u64]) {
+                folded = true
+                p += 3u64
+                while p < n && is_ows_byte(it.raw[p]) {
+                    p += 1u64
+                }
+            } else {
+                break
+            }
+        } else {
+            p += 1u64
+        }
+    }
+    let val_end: u64 = p
+    if p + 2u64 <= n && it.raw[p] == 13u8 && it.raw[p + 1u64] == 10u8 {
+        p += 2u64
+    }
+    it.pos = p
+
+    // Trim leading/trailing ASCII whitespace on value
+    let ve: u64 = val_end
+    while ve > val_start && is_ascii_ws(it.raw[ve - 1u64]) {
+        ve -= 1u64
+    }
+    let vs: u64 = val_start
+    while vs < ve && is_ascii_ws(it.raw[vs]) {
+        vs += 1u64
+    }
+
+    .Some(HeaderView {
+        name,
+        value: it.raw[vs..ve],
+        value_start: vs,
+        has_obs_fold: folded,
+    })
+}
+
+/// Find the last value of header `target` (case-insensitive) inside `headers_raw`, with zero allocations.
+pub fn find_header_in(headers_raw: [u8], target: HeaderName) -> Option<[u8]> {
+    let it: HeaderIter = HeaderIter.new(headers_raw)
+    let has_found: bool = false
+    let found_start: u64 = 0u64
+    let found_end: u64 = 0u64
+    loop {
+        let .Some(h) = it.next() else { break }
+        if h.kind() == target {
+            has_found = true
+            found_start = h.value_start
+            found_end = h.value_start + h.value.len()
+        }
+    }
+    if has_found {
+        .Some(headers_raw[found_start..found_end])
+    } else {
+        .None
+    }
+}
+
+/// Find the last value of header `target_name` (case-insensitive raw bytes) inside `headers_raw`.
+pub fn find_header_bytes_in(headers_raw: [u8], target_name: [u8]) -> Option<[u8]> {
+    let it: HeaderIter = HeaderIter.new(headers_raw)
+    let has_found: bool = false
+    let found_start: u64 = 0u64
+    let found_end: u64 = 0u64
+    loop {
+        let .Some(h) = it.next() else { break }
+        if eq_ignore_ascii_case(h.name, target_name) {
+            has_found = true
+            found_start = h.value_start
+            found_end = h.value_start + h.value.len()
+        }
+    }
+    if has_found {
+        .Some(headers_raw[found_start..found_end])
+    } else {
+        .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RequestView & ResponseView Zero-Alloc Accessors
+// ---------------------------------------------------------------------------
+
+/// Full wire bytes of this request (excluding any skipped leading CRLFs).
+@inline(always)
+pub fn RequestView.wire_bytes(r: RequestView) -> [u8] {
+    r.wire
+}
+
+/// Exact raw method token bytes from the request line.
+@inline(always)
+pub fn RequestView.method_raw(r: RequestView) -> [u8] {
+    r.wire[0u64..r.method_len.to_u64()]
+}
+
+/// Exact request URI bytes (`"*"` for wildcard requests).
+@inline(always)
+pub fn RequestView.uri(r: RequestView) -> [u8] {
+    r.wire[r.uri_start.to_u64()..r.uri_end.to_u64()]
+}
+
+/// Raw validated header block bytes (each line terminated by `\r\n`, excluding final blank `\r\n`).
+@inline(always)
+pub fn RequestView.headers_raw(r: RequestView) -> [u8] {
+    r.wire[r.hdrs_start.to_u64()..r.hdrs_end.to_u64()]
+}
+
+/// Message body slice (exact length given by `Content-Length`, or empty).
+@inline(always)
+pub fn RequestView.body(r: RequestView) -> [u8] {
+    r.wire[r.body_start.to_u64()..r.wire.len()]
+}
+
+/// True iff this request uses the wildcard request URI `"*"` (e.g. `OPTIONS * RTSP/2.0`).
+@inline(always)
+pub fn RequestView.is_wildcard(r: RequestView) -> bool {
+    let u: [u8] = r.uri()
+    u.len() == 1u64 && u[0u64] == 42u8
+}
+
+/// Return `.None` for wildcard `"*"` requests, or `.Some(uri)` otherwise.
+@inline(always)
+pub fn RequestView.request_uri(r: RequestView) -> Option<[u8]> {
+    let u: [u8] = r.uri()
+    if u.len() == 1u64 && u[0u64] == 42u8 {
+        .None
+    } else {
+        .Some(u)
+    }
+}
+
+/// Zero-allocation iterator over all headers of this request.
+@inline(always)
+pub fn RequestView.headers(r: RequestView) -> HeaderIter {
+    HeaderIter.new(r.headers_raw())
+}
+
+/// Look up a standard header value on this request (case-insensitive, zero allocations).
+@inline(always)
+pub fn RequestView.header(r: RequestView, target: HeaderName) -> Option<[u8]> {
+    find_header_in(r.headers_raw(), target)
+}
+
+/// Look up a header value by raw ASCII name on this request (case-insensitive, zero allocations).
+@inline(always)
+pub fn RequestView.header_bytes(r: RequestView, name: [u8]) -> Option<[u8]> {
+    find_header_bytes_in(r.headers_raw(), name)
+}
+
+/// Parse the `CSeq` header on this request, if present.
+pub fn RequestView.cseq(r: RequestView) -> Option<CSeq> fails { RtspError } {
+    match r.header(.CSeq) {
+        .Some(v) => .Some(CSeq.parse(v)?),
+        .None => .None,
+    }
+}
+
+/// Parse the `Session` header on this request, if present.
+pub fn RequestView.session(r: RequestView) -> Option<SessionView> fails { RtspError } {
+    match r.header(.Session) {
+        .Some(v) => .Some(SessionView.parse(v)?),
+        .None => .None,
+    }
+}
+
+/// Parse the `Range` header on this request, if present.
+pub fn RequestView.range(r: RequestView) -> Option<RangeView> fails { RtspError } {
+    match r.header(.Range) {
+        .Some(v) => .Some(RangeView.parse(v)?),
+        .None => .None,
+    }
+}
+
+/// Return a `TransportIter` for this request's `Transport` header, if present.
+@inline(always)
+pub fn RequestView.transports(r: RequestView) -> Option<TransportIter> {
+    match r.header(.Transport) {
+        .Some(v) => .Some(TransportIter.new(v)),
+        .None => .None,
+    }
+}
+
+/// Full wire bytes of this response (excluding any skipped leading CRLFs).
+@inline(always)
+pub fn ResponseView.wire_bytes(r: ResponseView) -> [u8] {
+    r.wire
+}
+
+/// Validated UTF-8 reason phrase bytes.
+@inline(always)
+pub fn ResponseView.reason(r: ResponseView) -> [u8] {
+    r.wire[r.reason_start.to_u64()..r.reason_end.to_u64()]
+}
+
+/// Raw validated header block bytes (each line terminated by `\r\n`, excluding final blank `\r\n`).
+@inline(always)
+pub fn ResponseView.headers_raw(r: ResponseView) -> [u8] {
+    r.wire[r.hdrs_start.to_u64()..r.hdrs_end.to_u64()]
+}
+
+/// Message body slice (exact length given by `Content-Length`, or empty).
+@inline(always)
+pub fn ResponseView.body(r: ResponseView) -> [u8] {
+    r.wire[r.body_start.to_u64()..r.wire.len()]
+}
+
+/// Zero-allocation iterator over all headers of this response.
+@inline(always)
+pub fn ResponseView.headers(r: ResponseView) -> HeaderIter {
+    HeaderIter.new(r.headers_raw())
+}
+
+/// Look up a standard header value on this response (case-insensitive, zero allocations).
+@inline(always)
+pub fn ResponseView.header(r: ResponseView, target: HeaderName) -> Option<[u8]> {
+    find_header_in(r.headers_raw(), target)
+}
+
+/// Look up a header value by raw ASCII name on this response (case-insensitive, zero allocations).
+@inline(always)
+pub fn ResponseView.header_bytes(r: ResponseView, name: [u8]) -> Option<[u8]> {
+    find_header_bytes_in(r.headers_raw(), name)
+}
+
+/// Parse the `CSeq` header on this response, if present.
+pub fn ResponseView.cseq(r: ResponseView) -> Option<CSeq> fails { RtspError } {
+    match r.header(.CSeq) {
+        .Some(v) => .Some(CSeq.parse(v)?),
+        .None => .None,
+    }
+}
+
+/// Parse the `Session` header on this response, if present.
+pub fn ResponseView.session(r: ResponseView) -> Option<SessionView> fails { RtspError } {
+    match r.header(.Session) {
+        .Some(v) => .Some(SessionView.parse(v)?),
+        .None => .None,
+    }
+}
+
+/// Parse the `Range` header on this response, if present.
+pub fn ResponseView.range(r: ResponseView) -> Option<RangeView> fails { RtspError } {
+    match r.header(.Range) {
+        .Some(v) => .Some(RangeView.parse(v)?),
+        .None => .None,
+    }
+}
+
+/// Return a `TransportIter` for this response's `Transport` header, if present.
+@inline(always)
+pub fn ResponseView.transports(r: ResponseView) -> Option<TransportIter> {
+    match r.header(.Transport) {
+        .Some(v) => .Some(TransportIter.new(v)),
+        .None => .None,
+    }
+}
+
+/// Return an `RtpInfoIter` for this response's `RTP-Info` header, if present.
+@inline(always)
+pub fn ResponseView.rtp_info(r: ResponseView) -> Option<RtpInfoIter> {
+    match r.header(.RtpInfo) {
+        .Some(v) => .Some(RtpInfoIter.new(v)),
+        .None => .None,
+    }
+}
+
+/// Return a `PublicIter` for this response's `Public` header, if present.
+@inline(always)
+pub fn ResponseView.public_methods(r: ResponseView) -> Option<PublicIter> {
+    match r.header(.Public) {
+        .Some(v) => .Some(PublicIter.new(v)),
+        .None => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Core Streaming Zero-Alloc Parser (`parse_message`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv enum HeaderBlockOutcome {
+    Done { hdrs_end: u64, body_start: u64, content_length: u64 }
+    NeedMore { needed: u64 }
+    Err(RtspError)
+}
+
+/// Scan and validate the RTSP header block starting at `start`, enforcing RFC 7826 token names,
+/// UTF-8 values, `obs-fold` continuations, and strict `Content-Length` consistency.
+priv fn scan_headers_block(buf: [u8], start: u64) -> HeaderBlockOutcome {
+    let n: u64 = buf.len()
+    let q: u64 = start
+    let has_cl: bool = false
+    let content_len: u64 = 0u64
+
+    loop {
+        if q >= n {
+            return .NeedMore { needed: 0u64 }
+        }
+        if buf[q] == 13u8 {
+            if q + 1u64 >= n {
+                return .NeedMore { needed: 1u64 }
+            }
+            if buf[q + 1u64] == 10u8 {
+                return .Done {
+                    hdrs_end: q,
+                    body_start: q + 2u64,
+                    content_length: content_len,
+                }
+            }
+            return .Err(.InvalidHeaderLine { offset: q })
+        }
+
+        // Parse header field-name (non-empty token before ':')
+        let name_start: u64 = q
+        while q < n && is_token_byte(buf[q]) {
+            q += 1u64
+        }
+        if q >= n {
+            return .NeedMore { needed: 0u64 }
+        }
+        if buf[q] != 58u8 || q == name_start {
+            return .Err(.InvalidHeaderName { offset: name_start })
+        }
+        let name_end: u64 = q
+        q += 1u64
+
+        // Skip horizontal whitespace after ':'
+        while q < n && is_ows_byte(buf[q]) {
+            q += 1u64
+        }
+        if q >= n {
+            return .NeedMore { needed: 0u64 }
+        }
+
+        let val_start: u64 = q
+        let found_eol: bool = false
+        let val_end: u64 = q
+        while q < n {
+            let b: u8 = buf[q]
+            if b == 13u8 {
+                if q + 1u64 >= n {
+                    return .NeedMore { needed: 1u64 }
+                }
+                if buf[q + 1u64] != 10u8 {
+                    return .Err(.InvalidHeaderLine { offset: q })
+                }
+                // Need at least 1 byte after CRLF to distinguish obs-fold from next line / end-of-headers
+                if q + 2u64 >= n {
+                    return .NeedMore { needed: 1u64 }
+                }
+                let next_b: u8 = buf[q + 2u64]
+                if is_ows_byte(next_b) {
+                    // Multiline obs-fold continuation
+                    q += 3u64
+                    while q < n && is_ows_byte(buf[q]) {
+                        q += 1u64
+                    }
+                } else {
+                    val_end = q
+                    q += 2u64
+                    found_eol = true
+                    break
+                }
+            } else if b == 10u8 {
+                return .Err(.InvalidHeaderLine { offset: q })
+            } else {
+                q += 1u64
+            }
+        }
+        if !found_eol {
+            return .NeedMore { needed: 0u64 }
+        }
+
+        // Validate UTF-8 on trimmed header value
+        let ve: u64 = val_end
+        while ve > val_start && is_ascii_ws(buf[ve - 1u64]) {
+            ve -= 1u64
+        }
+        let vs: u64 = val_start
+        while vs < ve && is_ascii_ws(buf[vs]) {
+            vs += 1u64
+        }
+        let val_slice: [u8] = buf[vs..ve]
+        match validate_utf8_offset(val_slice) {
+            .Some(bad) => return .Err(.InvalidUtf8 { offset: vs + bad }),
+            .None => (),
+        }
+
+        // Validate Content-Length if this is a Content-Length header
+        let name_slice: [u8] = buf[name_start..name_end]
+        if name_slice.len() == 14u64 && eq_ignore_ascii_case(name_slice, "content-length") {
+            let .Some(cl) = parse_u64_digits(val_slice) else {
+                return .Err(.InvalidContentLength { offset: vs })
+            }
+            if has_cl {
+                if cl != content_len {
+                    return .Err(.ConflictingContentLength { first: content_len, second: cl })
+                }
+            } else {
+                has_cl = true
+                content_len = cl
+            }
+        }
+    }
+}
+
+/// Incrementally parse a single RTSP message (`Request`, `Response`, or interleaved `$` `Data`)
+/// from the start of `buf` with zero heap allocations.
+///
+/// Leading empty `\r\n` lines (keepalive separators) are skipped, matching `rtsp-types`.
+pub fn parse_message(buf: [u8]) -> ParseStatus {
+    let n: u64 = buf.len()
+    let p: u64 = 0u64
+
+    // Skip leading empty CRLF lines
+    while p + 2u64 <= n && buf[p] == 13u8 && buf[p + 1u64] == 10u8 {
+        p += 2u64
+    }
+    if p >= n {
+        return .Incomplete { needed: 0u64 }
+    }
+    if p + 1u64 == n && buf[p] == 13u8 {
+        return .Incomplete { needed: 1u64 }
+    }
+
+    // 1. Interleaved binary data frame: `$ <ch:u8> <len:u16_be> <payload>`
+    if buf[p] == INTERLEAVED_MAGIC {
+        let rem: u64 = n - p
+        if rem < INTERLEAVED_HEADER_LEN {
+            return .Incomplete { needed: INTERLEAVED_HEADER_LEN - rem }
+        }
+        let ch: u8 = buf[p + 1u64]
+        let plen: u64 = std.bytes.load_u16_be(buf, p + 2u64).to_u64()
+        let total: u64 = INTERLEAVED_HEADER_LEN + plen
+        if rem < total {
+            return .Incomplete { needed: total - rem }
+        }
+        let pay_start: u64 = p + INTERLEAVED_HEADER_LEN
+        return .Complete {
+            message: .Data(DataView {
+                channel_id: ch,
+                payload: buf[pay_start..pay_start + plen],
+            }),
+            consumed: p + total,
+        }
+    }
+
+    // 2. Find end of start line (CRLF)
+    let line_end: u64 = p
+    let found_line: bool = false
+    while line_end < n {
+        let b: u8 = buf[line_end]
+        if b == 13u8 {
+            if line_end + 1u64 >= n {
+                return .Incomplete { needed: 1u64 }
+            }
+            if buf[line_end + 1u64] == 10u8 {
+                found_line = true
+                break
+            }
+            return .Invalid(.InvalidStartLine { offset: line_end })
+        }
+        if b == 10u8 || b == 0u8 {
+            return .Invalid(.InvalidStartLine { offset: line_end })
+        }
+        line_end += 1u64
+    }
+    if !found_line {
+        return .Incomplete { needed: 0u64 }
+    }
+
+    let line_len: u64 = line_end - p
+    let hdrs_start: u64 = line_end + 2u64
+
+    // 3. Dispatch Response (`RTSP/...`) vs Request (`<METHOD> <URI> RTSP/...`)
+    let is_response: bool = line_len >= 5u64
+        && buf[p] == 82u8
+        && buf[p + 1u64] == 84u8
+        && buf[p + 2u64] == 83u8
+        && buf[p + 3u64] == 80u8
+        && buf[p + 4u64] == 47u8
+
+    if is_response {
+        if line_len < 8u64 {
+            return .Invalid(.UnsupportedVersion { offset: p })
+        }
+        let .Some(version) = Version.parse_bytes(buf[p..p + 8u64]) else {
+            return .Invalid(.UnsupportedVersion { offset: p })
+        }
+        if line_len < 13u64 || buf[p + 8u64] != 32u8 {
+            return .Invalid(.InvalidStartLine { offset: p + 8u64 })
+        }
+        let d0: u8 = buf[p + 9u64]
+        let d1: u8 = buf[p + 10u64]
+        let d2: u8 = buf[p + 11u64]
+        if d0 < 48u8 || d0 > 57u8 || d1 < 48u8 || d1 > 57u8 || d2 < 48u8 || d2 > 57u8 {
+            return .Invalid(.InvalidStatusCode { offset: p + 9u64 })
+        }
+        if buf[p + 12u64] != 32u8 {
+            return .Invalid(.InvalidStartLine { offset: p + 12u64 })
+        }
+        let code_raw: u16 = (d0 - 48u8).to_u16() * 100u16
+            + (d1 - 48u8).to_u16() * 10u16
+            + (d2 - 48u8).to_u16()
+        let reason: [u8] = buf[p + 13u64..line_end]
+        match validate_utf8_offset(reason) {
+            .Some(bad) => return .Invalid(.InvalidUtf8 { offset: p + 13u64 + bad }),
+            .None => (),
+        }
+
+        match scan_headers_block(buf, hdrs_start) {
+            .NeedMore { needed } => return .Incomplete { needed },
+            .Err(e) => return .Invalid(e),
+            .Done { hdrs_end, body_start, content_length } => {
+                let rem: u64 = n - body_start
+                if rem < content_length {
+                    return .Incomplete { needed: content_length - rem }
+                }
+                let end_pos: u64 = body_start + content_length
+                if end_pos - p > 0xFFFF_FFFFu64 {
+                    return .Invalid(.InvalidContentLength { offset: p })
+                }
+                return .Complete {
+                    message: .Response(ResponseView {
+                        version,
+                        status: StatusCode { raw: code_raw },
+                        wire: buf[p..end_pos],
+                        reason_start: 13u32,
+                        reason_end: (line_end - p).to_u32(),
+                        hdrs_start: (hdrs_start - p).to_u32(),
+                        hdrs_end: (hdrs_end - p).to_u32(),
+                        body_start: (body_start - p).to_u32(),
+                    }),
+                    consumed: end_pos,
+                }
+            },
+        }
+    }
+
+    // Request line: `<METHOD> SP <URI> SP <VERSION>`
+    let m_end: u64 = p
+    while m_end < line_end && buf[m_end] != 32u8 {
+        if !is_token_byte(buf[m_end]) {
+            return .Invalid(.InvalidMethod { offset: m_end })
+        }
+        m_end += 1u64
+    }
+    if m_end == p || m_end >= line_end {
+        return .Invalid(.InvalidMethod { offset: p })
+    }
+    let method_raw: [u8] = buf[p..m_end]
+    let method: Method = Method.from_bytes(method_raw)
+
+    let u_start: u64 = m_end + 1u64
+    let u_end: u64 = u_start
+    while u_end < line_end && buf[u_end] != 32u8 {
+        if !is_vchar_byte(buf[u_end]) {
+            return .Invalid(.InvalidUri { offset: u_end })
+        }
+        u_end += 1u64
+    }
+    if u_end == u_start || u_end >= line_end {
+        return .Invalid(.InvalidUri { offset: u_start })
+    }
+
+    let v_start: u64 = u_end + 1u64
+    let .Some(version) = Version.parse_bytes(buf[v_start..line_end]) else {
+        return .Invalid(.UnsupportedVersion { offset: v_start })
+    }
+
+    match scan_headers_block(buf, hdrs_start) {
+        .NeedMore { needed } => .Incomplete { needed },
+        .Err(e) => .Invalid(e),
+        .Done { hdrs_end, body_start, content_length } => {
+            let rem: u64 = n - body_start
+            if rem < content_length {
+                return .Incomplete { needed: content_length - rem }
+            }
+            let end_pos: u64 = body_start + content_length
+            if end_pos - p > 0xFFFF_FFFFu64 {
+                return .Invalid(.InvalidContentLength { offset: p })
+            }
+            .Complete {
+                message: .Request(RequestView {
+                    method,
+                    version,
+                    wire: buf[p..end_pos],
+                    method_len: (m_end - p).to_u32(),
+                    uri_start: (u_start - p).to_u32(),
+                    uri_end: (u_end - p).to_u32(),
+                    hdrs_start: (hdrs_start - p).to_u32(),
+                    hdrs_end: (hdrs_end - p).to_u32(),
+                    body_start: (body_start - p).to_u32(),
+                }),
+                consumed: end_pos,
+            }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MessageStreamIter (Zero-Alloc @derive(Copy) Mixed Request/Response/Data Stream)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation `@derive(Copy)` streaming decoder consuming a continuous RTSP TCP stream
+/// mixing `Request`, `Response`, and interleaved binary `$` RTP/RTCP packets.
+@derive(Copy)
+pub struct MessageStreamIter {
+    priv data: [u8]
+    priv pos: u64
+}
+
+/// Create a `MessageStreamIter` starting at byte offset `0` of `data`.
+@inline(always)
+pub fn MessageStreamIter.new(data: [u8]) -> MessageStreamIter {
+    MessageStreamIter { data, pos: 0u64 }
+}
+
+/// Current byte offset consumed from the underlying buffer.
+@inline(always)
+pub fn MessageStreamIter.position(it: MessageStreamIter) -> u64 {
+    it.pos
+}
+
+/// Unconsumed tail slice remaining in the stream.
+@inline(always)
+pub fn MessageStreamIter.remaining(it: MessageStreamIter) -> [u8] {
+    it.data[it.pos..it.data.len()]
+}
+
+/// True iff all bytes in the underlying buffer have been consumed.
+@inline(always)
+pub fn MessageStreamIter.is_empty(it: MessageStreamIter) -> bool {
+    it.pos >= it.data.len()
+}
+
+/// Non-failing incremental step for live socket buffers: advances `pos` only on `.Complete`.
+@inline
+pub fn MessageStreamIter.next_status(mut it: MessageStreamIter) -> ParseStatus {
+    let status: ParseStatus = parse_message(it.data[it.pos..it.data.len()])
+    match status {
+        .Complete { consumed, .. } => {
+            it.pos += consumed
+            status
+        },
+        .Incomplete { .. } => status,
+        .Invalid(_) => status,
+    }
+}
+
+/// Yield the next complete `MessageView` from a complete stream buffer, or `.None` at exact EOF.
+/// Fails with `.UnexpectedEndOfStream` on truncated trailing frames or the underlying `RtspError`.
+@inline
+pub fn MessageStreamIter.next(mut it: MessageStreamIter) -> Option<MessageView> fails { RtspError } {
+    if it.pos >= it.data.len() {
+        return .None
+    }
+    match parse_message(it.data[it.pos..it.data.len()]) {
+        .Complete { message, consumed } => {
+            it.pos += consumed
+            .Some(message)
+        },
+        .Incomplete { needed } => {
+            fail .UnexpectedEndOfStream { offset: it.pos, needed }
+        },
+        .Invalid(err) => fail err,
+    }
+}

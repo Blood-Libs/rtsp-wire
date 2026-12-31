@@ -1,0 +1,656 @@
+/// Comprehensive parser, streaming framing, RFC 2326 / RFC 7826 method & status code,
+/// interleaved binary `$`, header iteration, and syntax-error tests for `rtsp_wire`.
+namespace rtsp_wire
+
+priv fn expect_complete(status: ParseStatus) -> (MessageView, u64) {
+    match status {
+        .Complete { message, consumed } => (message, consumed),
+        .Incomplete { .. } => {
+            assert false
+            (.Data(DataView { channel_id: 0u8, payload: [] }), 0u64)
+        },
+        .Invalid(_) => {
+            assert false
+            (.Data(DataView { channel_id: 0u8, payload: [] }), 0u64)
+        },
+    }
+}
+
+priv fn expect_invalid(status: ParseStatus) -> RtspError {
+    match status {
+        .Invalid(err) => err,
+        _ => {
+            assert false
+            .InvalidStartLine { offset: 0u64 }
+        },
+    }
+}
+
+test "parse_all_standard_methods_and_extension" {
+    let methods: [str; 13] = [
+        "DESCRIBE",
+        "ANNOUNCE",
+        "GET_PARAMETER",
+        "OPTIONS",
+        "PAUSE",
+        "PLAY",
+        "PLAY_NOTIFY",
+        "RECORD",
+        "REDIRECT",
+        "SETUP",
+        "SET_PARAMETER",
+        "TEARDOWN",
+        "X_VENDOR_SYNC",
+    ]
+    let expected: [Method; 13] = [
+        .Describe,
+        .Announce,
+        .GetParameter,
+        .Options,
+        .Pause,
+        .Play,
+        .PlayNotify,
+        .Record,
+        .Redirect,
+        .Setup,
+        .SetParameter,
+        .Teardown,
+        .Extension,
+    ]
+    let i: u64 = 0u64
+    while i < 13u64 {
+        let m_str: str = methods[i]
+        let ver: Version = if i % 2u64 == 0u64 { .V1_0 } else { .V2_0 }
+        let w: RtspWriter = RtspWriter.new()
+        w.begin_request_raw(m_str, "rtsp://cam01.local:554/stream0", ver)?
+        w.header_cseq((i + 1u64).to_u32())
+        w.finish_empty()?
+
+        let wire: [u8] = w.as_bytes()
+        let pair: (MessageView, u64) = expect_complete(parse_message(wire))
+        assert pair.1 == wire.len()
+        match pair.0 {
+            .Request(req) => {
+                assert req.method == expected[i]
+                assert std.bytes.eq(req.method_raw(), m_str)
+                assert std.bytes.eq(req.uri(), "rtsp://cam01.local:554/stream0")
+                assert !req.is_wildcard()
+                assert req.version == ver
+                let .Some(cseq) = req.cseq()? else { assert false; return }
+                assert cseq.value == (i + 1u64).to_u32()
+                assert req.body().len() == 0u64
+            },
+            _ => assert false,
+        }
+        i += 1u64
+    }
+    assert Method.Announce.is_rtsp1_only()
+    assert Method.Record.is_rtsp1_only()
+    assert Method.PlayNotify.is_rtsp2_only()
+    assert !Method.Play.is_rtsp1_only()
+    assert !Method.Play.is_rtsp2_only()
+}
+
+test "parse_wildcard_options_rtsp1_and_rtsp2" {
+    let raw1: [u8] = "OPTIONS * RTSP/1.0\r\nCSeq: 1\r\nUser-Agent: BloodCam/1.0\r\n\r\n"
+    let p1: (MessageView, u64) = expect_complete(parse_message(raw1))
+    assert p1.1 == raw1.len()
+    match p1.0 {
+        .Request(req) => {
+            assert req.method == .Options
+            assert req.version == .V1_0
+            assert req.is_wildcard()
+            assert req.request_uri() is .None
+            assert std.bytes.eq(req.uri(), "*")
+            let .Some(ua) = req.header(.UserAgent) else { assert false; return }
+            assert std.bytes.eq(ua, "BloodCam/1.0")
+        },
+        _ => assert false,
+    }
+
+    let raw2: [u8] = "OPTIONS * RTSP/2.0\r\nCSeq: 2\r\nSupported: play.basic, play.scale\r\n\r\n"
+    let p2: (MessageView, u64) = expect_complete(parse_message(raw2))
+    assert p2.1 == raw2.len()
+    match p2.0 {
+        .Request(req) => {
+            assert req.method == .Options
+            assert req.version == .V2_0
+            assert req.is_wildcard()
+            let .Some(sup) = req.header(.Supported) else { assert false; return }
+            assert std.bytes.eq(sup, "play.basic, play.scale")
+        },
+        _ => assert false,
+    }
+}
+
+test "parse_status_codes_100_through_553" {
+    let codes: [StatusCode; 18] = [
+        STATUS_CONTINUE,
+        STATUS_OK,
+        STATUS_CREATED,
+        STATUS_LOW_ON_STORAGE_SPACE,
+        STATUS_MOVED_PERMANENTLY,
+        STATUS_FOUND,
+        STATUS_BAD_REQUEST,
+        STATUS_UNAUTHORIZED,
+        STATUS_NOT_FOUND,
+        STATUS_METHOD_NOT_ALLOWED,
+        STATUS_SESSION_NOT_FOUND,
+        STATUS_METHOD_NOT_VALID_IN_THIS_STATE,
+        STATUS_INVALID_RANGE,
+        STATUS_UNSUPPORTED_TRANSPORT,
+        STATUS_INTERNAL_SERVER_ERROR,
+        STATUS_NOT_IMPLEMENTED,
+        STATUS_RTSP_VERSION_NOT_SUPPORTED,
+        STATUS_OPTION_NOT_SUPPORTED,
+    ]
+    let i: u64 = 0u64
+    while i < 18u64 {
+        let sc: StatusCode = codes[i]
+        let w: RtspWriter = RtspWriter.new()
+        w.begin_response_default(.V2_0, sc)?
+        w.header_cseq((i + 10u64).to_u32())
+        w.finish_empty()?
+
+        let pair: (MessageView, u64) = expect_complete(parse_message(w.as_bytes()))
+        assert pair.1 == w.len()
+        match pair.0 {
+            .Response(resp) => {
+                assert resp.version == .V2_0
+                assert resp.status == sc
+                assert std.bytes.eq(resp.reason(), sc.reason_phrase())
+            },
+            _ => assert false,
+        }
+        i += 1u64
+    }
+
+    assert STATUS_CONTINUE.is_informational()
+    assert STATUS_OK.is_success()
+    assert STATUS_MOVED_PERMANENTLY.is_redirection()
+    assert STATUS_SESSION_NOT_FOUND.is_client_error()
+    assert STATUS_OPTION_NOT_SUPPORTED.is_server_error()
+    assert STATUS_PROXY_UNAVAILABLE.is_server_error()
+    let custom: StatusCode = StatusCode.new(499u16)?
+    assert custom.is_client_error()
+}
+
+test "parse_describe_200_ok_with_sdp_body" {
+    let sdp: str = "v=0\r\no=- 12345 1 IN IP4 192.168.1.10\r\ns=LiveCam\r\nt=0 0\r\nm=video 0 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\na=control:trackID=0\r\n"
+    let w: RtspWriter = RtspWriter.new()
+    w.begin_response_default(.V1_0, STATUS_OK)?
+    w.header_cseq(2u32)
+    w.header(.ContentBase, "rtsp://192.168.1.10:554/stream0/")?
+    w.header_content_type("application/sdp")
+    w.finish_body(sdp)?
+
+    let pair: (MessageView, u64) = expect_complete(parse_message(w.as_bytes()))
+    assert pair.1 == w.len()
+    match pair.0 {
+        .Response(resp) => {
+            assert resp.version == .V1_0
+            assert resp.status == STATUS_OK
+            assert std.bytes.eq(resp.body(), sdp)
+            let .Some(ct) = resp.header(.ContentType) else { assert false; return }
+            assert std.bytes.eq(ct, "application/sdp")
+            let .Some(cl) = resp.header(.ContentLength) else { assert false; return }
+            assert parse_u64_digits(cl) == .Some(sdp.len())
+        },
+        _ => assert false,
+    }
+}
+
+test "parse_interleaved_binary_data_0_12_1400_and_65535_bytes" {
+    // 0-byte interleaved frame
+    let f0: [u8; 4] = [0x24u8, 0u8, 0u8, 0u8]
+    let p0: (MessageView, u64) = expect_complete(parse_message(f0))
+    assert p0.1 == 4u64
+    match p0.0 {
+        .Data(d) => {
+            assert d.channel_id == 0u8
+            assert d.payload.len() == 0u64
+        },
+        _ => assert false,
+    }
+
+    // 12-byte minimal RTP header on channel 0
+    let f12: [u8; 16] = [
+        0x24u8, 0x00u8, 0x00u8, 0x0Cu8,
+        0x80u8, 0x60u8, 0x01u8, 0x23u8,
+        0x00u8, 0x01u8, 0x5Fu8, 0x90u8,
+        0xDEu8, 0xADu8, 0xBEu8, 0xEFu8,
+    ]
+    let p12: (MessageView, u64) = expect_complete(parse_message(f12))
+    assert p12.1 == 16u64
+    match p12.0 {
+        .Data(d) => {
+            assert d.channel_id == 0u8
+            assert d.payload.len() == 12u64
+            assert d.payload[0u64] == 0x80u8
+            assert d.payload[11u64] == 0xEFu8
+        },
+        _ => assert false,
+    }
+
+    // 1400-byte MTU RTP packet on channel 2
+    let p1400_pay: Vec<u8> = Vec.with_capacity<u8>(1400u64)
+    let i: u64 = 0u64
+    while i < 1400u64 {
+        p1400_pay.push((i & 0xFFu64).to_u8())
+        i += 1u64
+    }
+    let w1400: RtspWriter = RtspWriter.with_capacity(1404u64)
+    w1400.write_data(2u8, p1400_pay.view_of())?
+    let r1400: (MessageView, u64) = expect_complete(parse_message(w1400.as_bytes()))
+    assert r1400.1 == 1404u64
+    match r1400.0 {
+        .Data(d) => {
+            assert d.channel_id == 2u8
+            assert std.bytes.eq(d.payload, p1400_pay.view_of())
+        },
+        _ => assert false,
+    }
+
+    // 65535-byte maximum u16::MAX interleaved frame on channel 255
+    let max_pay: Vec<u8> = Vec.with_capacity<u8>(65535u64)
+    let j: u64 = 0u64
+    while j < 65535u64 {
+        max_pay.push(((j * 7u64) & 0xFFu64).to_u8())
+        j += 1u64
+    }
+    let wmax: RtspWriter = RtspWriter.with_capacity(65539u64)
+    wmax.write_data(255u8, max_pay.view_of())?
+    let rmax: (MessageView, u64) = expect_complete(parse_message(wmax.as_bytes()))
+    assert rmax.1 == 65539u64
+    match rmax.0 {
+        .Data(d) => {
+            assert d.channel_id == 255u8
+            assert d.payload.len() == 65535u64
+            assert d.payload[0u64] == 0u8
+            assert d.payload[65534u64] == ((65534u64 * 7u64) & 0xFFu64).to_u8()
+        },
+        _ => assert false,
+    }
+}
+
+test "parse_incremental_byte_by_byte_every_boundary" {
+    let msg1: [u8] = "SETUP rtsp://cam.local/live/track0 RTSP/1.0\r\nCSeq: 3\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n"
+    let k: u64 = 0u64
+    while k < msg1.len() {
+        assert parse_message(msg1[0u64..k]) is .Incomplete { .. }
+        k += 1u64
+    }
+    let r1: (MessageView, u64) = expect_complete(parse_message(msg1))
+    assert r1.1 == msg1.len()
+
+    let msg2: [u8] = "RTSP/2.0 200 OK\r\nContent-Length: 14\r\nContent-Type: text/plain\r\nCSeq: 4\r\n\r\nhello-rtsp-2.0"
+    let m: u64 = 0u64
+    while m < msg2.len() {
+        let st: ParseStatus = parse_message(msg2[0u64..m])
+        assert st is .Incomplete { .. }
+        if m >= msg2.len() - 14u64 {
+            match st {
+                .Incomplete { needed } => assert needed == msg2.len() - m,
+                _ => assert false,
+            }
+        }
+        m += 1u64
+    }
+    let r2: (MessageView, u64) = expect_complete(parse_message(msg2))
+    assert r2.1 == msg2.len()
+
+    // Interleaved data byte-by-byte with exact needed hint
+    let msg3: [u8; 10] = [0x24u8, 1u8, 0u8, 6u8, 10u8, 20u8, 30u8, 40u8, 50u8, 60u8]
+    let d: u64 = 0u64
+    while d < 10u64 {
+        let st: ParseStatus = parse_message(msg3[0u64..d])
+        match st {
+            .Incomplete { needed } => {
+                if d >= 4u64 {
+                    assert needed == 10u64 - d
+                } else if d >= 1u64 {
+                    assert needed == 4u64 - d
+                }
+            },
+            _ => assert false,
+        }
+        d += 1u64
+    }
+    let r3: (MessageView, u64) = expect_complete(parse_message(msg3))
+    assert r3.1 == 10u64
+
+    // Multiline obs-fold byte-by-byte
+    let msg4: [u8] = "OPTIONS * RTSP/2.0\r\nCSeq: 1\r\nSupported: play.basic,\r\n\tplay.scale\r\n\r\n"
+    let f: u64 = 0u64
+    while f < msg4.len() {
+        assert parse_message(msg4[0u64..f]) is .Incomplete { .. }
+        f += 1u64
+    }
+    let r4: (MessageView, u64) = expect_complete(parse_message(msg4))
+    assert r4.1 == msg4.len()
+}
+
+test "parse_obs_fold_ows_trimming_and_unfolding" {
+    let raw: [u8] = "OPTIONS rtsp://media.example.com/movie RTSP/2.0\r\nCSeq:   42 \t\r\nSupported: \tplay.basic,\r\n   play.scale\r\n\t play.speed\r\nX-Empty:   \r\n\r\n"
+    let p: (MessageView, u64) = expect_complete(parse_message(raw))
+    assert p.1 == raw.len()
+    match p.0 {
+        .Request(req) => {
+            let it: HeaderIter = req.headers()
+            let .Some(h0) = it.next() else { assert false; return }
+            assert h0.kind() == .CSeq
+            assert std.bytes.eq(h0.value, "42")
+            assert !h0.has_obs_fold
+
+            let .Some(h1) = it.next() else { assert false; return }
+            assert h1.kind() == .Supported
+            assert h1.has_obs_fold
+            let unfolded: Vec<u8> = unfold_header_value(h1.value)
+            assert std.bytes.eq(unfolded.view_of(), "play.basic, play.scale play.speed")
+
+            let .Some(h2) = it.next() else { assert false; return }
+            assert h2.kind() == .Extension
+            assert std.bytes.eq(h2.name, "X-Empty")
+            assert h2.value.len() == 0u64
+            assert it.next() is .None
+        },
+        _ => assert false,
+    }
+}
+
+test "parse_leading_crlf_keepalives_and_mixed_stream_iter" {
+    let w: RtspWriter = RtspWriter.new()
+    w.begin_request(.Options, "*", .V2_0)?
+    w.header_cseq(1u32)
+    w.finish_empty()?
+
+    w.begin_response_default(.V2_0, STATUS_OK)?
+    w.header_cseq(1u32)
+    w.header(.Public, "OPTIONS, DESCRIBE, SETUP, PLAY, TEARDOWN")?
+    w.finish_empty()?
+
+    w.write_data(0u8, [0x80u8, 0x60u8, 0x00u8, 0x01u8])?
+    w.write_data(1u8, [0x80u8, 0xC8u8, 0x00u8, 0x06u8])?
+
+    w.begin_request(.Teardown, "rtsp://cam.local/live", .V2_0)?
+    w.header_cseq(2u32)
+    w.header_session("sess-99", .None)
+    w.finish_empty()?
+
+    // Prefix with keepalive CRLFs
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_str("\r\n\r\n")
+    buf.push_bytes(w.as_bytes())
+
+    let stream: MessageStreamIter = MessageStreamIter.new(buf.view_of())
+    let req_cnt: u64 = 0u64
+    let resp_cnt: u64 = 0u64
+    let data_cnt: u64 = 0u64
+    loop {
+        let .Some(msg) = stream.next()? else { break }
+        match msg {
+            .Request(_) => req_cnt += 1u64,
+            .Response(_) => resp_cnt += 1u64,
+            .Data(_) => data_cnt += 1u64,
+        }
+    }
+    assert req_cnt == 2u64
+    assert resp_cnt == 1u64
+    assert data_cnt == 2u64
+    assert stream.is_empty()
+    assert stream.position() == buf.len()
+}
+
+test "parse_duplicate_identical_and_conflicting_content_length" {
+    // Identical duplicate Content-Length headers are permitted
+    let ok_msg: [u8] = "RTSP/2.0 200 OK\r\nContent-Length: 5\r\ncontent-length: 5\r\n\r\n12345"
+    let p: (MessageView, u64) = expect_complete(parse_message(ok_msg))
+    assert p.1 == ok_msg.len()
+    match p.0 {
+        .Response(resp) => assert std.bytes.eq(resp.body(), "12345"),
+        _ => assert false,
+    }
+
+    // Conflicting duplicate Content-Length headers MUST be rejected
+    let bad_msg: [u8] = "RTSP/2.0 200 OK\r\nContent-Length: 5\r\nContent-Length: 3\r\n\r\n12345"
+    let err: RtspError = expect_invalid(parse_message(bad_msg))
+    assert err == .ConflictingContentLength { first: 5u64, second: 3u64 }
+}
+
+test "parse_syntax_and_protocol_errors" {
+    // Unsupported RTSP version in request & response
+    assert expect_invalid(parse_message("DESCRIBE rtsp://a/b RTSP/1.3\r\n\r\n")) is .UnsupportedVersion { .. }
+    assert expect_invalid(parse_message("RTSP/3.0 200 OK\r\n\r\n")) is .UnsupportedVersion { .. }
+    assert expect_invalid(parse_message("OPTIONS * HTTP/1.1\r\n\r\n")) is .UnsupportedVersion { .. }
+    assert expect_invalid(parse_message("HTTP/1.1 200 OK\r\n\r\n")) is .InvalidMethod { .. }
+
+    // Bad status code
+    assert expect_invalid(parse_message("RTSP/2.0 2XX OK\r\n\r\n")) is .InvalidStatusCode { .. }
+    assert expect_invalid(parse_message("RTSP/2.0 20 OK\r\n\r\n")) is .InvalidStatusCode { .. }
+
+    // Empty method / empty URI / bare LF
+    assert expect_invalid(parse_message(" rtsp://a/b RTSP/2.0\r\n\r\n")) is .InvalidMethod { .. }
+    assert expect_invalid(parse_message("OPTIONS  RTSP/2.0\r\n\r\n")) is .InvalidUri { .. }
+    assert expect_invalid(parse_message("OPTIONS * RTSP/2.0\n\n")) is .InvalidStartLine { .. }
+
+    // Invalid header names
+    assert expect_invalid(parse_message("RTSP/2.0 200 OK\r\n: foo\r\n\r\n")) is .InvalidHeaderName { .. }
+    assert expect_invalid(parse_message("RTSP/2.0 200 OK\r\nBad Name: 1\r\n\r\n")) is .InvalidHeaderName { .. }
+
+    // Invalid Content-Length values
+    assert expect_invalid(parse_message("OPTIONS * RTSP/2.0\r\nContent-Length: abc\r\n\r\n")) is .InvalidContentLength { .. }
+    assert expect_invalid(parse_message("OPTIONS * RTSP/2.0\r\nContent-Length: +10\r\n\r\n0123456789")) is .InvalidContentLength { .. }
+    assert expect_invalid(parse_message("OPTIONS * RTSP/2.0\r\nContent-Length: -1\r\n\r\n")) is .InvalidContentLength { .. }
+
+    // Invalid UTF-8 in reason phrase and header value
+    let bad_reason: [u8; 22] = [
+        82u8, 84u8, 83u8, 80u8, 47u8, 50u8, 46u8, 48u8, 32u8,
+        50u8, 48u8, 48u8, 32u8, 0xFFu8, 0xFEu8, 13u8, 10u8, 13u8, 10u8, 0u8, 0u8, 0u8,
+    ]
+    assert expect_invalid(parse_message(bad_reason[0u64..19u64])) is .InvalidUtf8 { .. }
+
+    let bad_hdr: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_hdr.push_str("RTSP/2.0 200 OK\r\nServer: ")
+    bad_hdr.push_byte(0xC0u8)
+    bad_hdr.push_byte(0xAFu8)
+    bad_hdr.push_str("\r\n\r\n")
+    assert expect_invalid(parse_message(bad_hdr.view_of())) is .InvalidUtf8 { .. }
+}
+
+test "header_name_canonical_table_and_case_insensitivity" {
+    assert HeaderName.from_bytes("cseq") == .CSeq
+    assert HeaderName.from_bytes("CSEQ") == .CSeq
+    assert HeaderName.from_bytes("content-length") == .ContentLength
+    assert HeaderName.from_bytes("Content-Type") == .ContentType
+    assert HeaderName.from_bytes("rtp-info") == .RtpInfo
+    assert HeaderName.from_bytes("RTP-INFO") == .RtpInfo
+    assert HeaderName.from_bytes("Transport") == .Transport
+    assert HeaderName.from_bytes("session") == .Session
+    assert HeaderName.from_bytes("RANGE") == .Range
+    assert HeaderName.from_bytes("Public") == .Public
+    assert HeaderName.from_bytes("WWW-Authenticate") == .WwwAuthenticate
+    assert HeaderName.from_bytes("Proxy-Authentication-Info") == .ProxyAuthenticationInfo
+    assert HeaderName.from_bytes("Connection-Credentials") == .ConnectionCredentials
+    assert HeaderName.from_bytes("X-Onvif-Replay") == .Extension
+
+    assert HeaderName.Transport.is_list_header()
+    assert HeaderName.RtpInfo.is_list_header()
+    assert HeaderName.Public.is_list_header()
+    assert !HeaderName.CSeq.is_list_header()
+    assert !HeaderName.Session.is_list_header()
+    assert !HeaderName.ContentLength.is_list_header()
+}
+
+test "parse_rtsp2_play_notify_and_redirect" {
+    let pn: [u8] = "PLAY_NOTIFY rtsp://media.example.com/movie RTSP/2.0\r\nCSeq: 12\r\nNotify-Reason: end-of-stream\r\nRequest-Status: cseq=5 status=200 reason=\"OK\"\r\nSession: S-998877\r\n\r\n"
+    let p1: (MessageView, u64) = expect_complete(parse_message(pn))
+    assert p1.1 == pn.len()
+    match p1.0 {
+        .Request(req) => {
+            assert req.method == .PlayNotify
+            assert req.version == .V2_0
+            let .Some(nr) = req.header(.NotifyReason) else { assert false; return }
+            assert std.bytes.eq(nr, "end-of-stream")
+            let .Some(rs) = req.header(.RequestStatus) else { assert false; return }
+            assert std.bytes.eq(rs, "cseq=5 status=200 reason=\"OK\"")
+            let .Some(sess) = req.session()? else { assert false; return }
+            assert std.bytes.eq(sess.id, "S-998877")
+        },
+        _ => assert false,
+    }
+
+    let rd: [u8] = "REDIRECT rtsp://media.example.com/movie RTSP/2.0\r\nCSeq: 13\r\nLocation: rtsp://backup.example.com/movie\r\nTerminate-Reason: Server-Admin\r\n\r\n"
+    let p2: (MessageView, u64) = expect_complete(parse_message(rd))
+    assert p2.1 == rd.len()
+    match p2.0 {
+        .Request(req) => {
+            assert req.method == .Redirect
+            let .Some(loc) = req.header(.Location) else { assert false; return }
+            assert std.bytes.eq(loc, "rtsp://backup.example.com/movie")
+            let .Some(tr) = req.header(.TerminateReason) else { assert false; return }
+            assert std.bytes.eq(tr, "Server-Admin")
+        },
+        _ => assert false,
+    }
+}
+
+test "parse_rtsp1_announce_and_record_with_sdp" {
+    let sdp: str = "v=0\r\ns=Ingest\r\nm=audio 0 RTP/AVP 97\r\n"
+    let w: RtspWriter = RtspWriter.new()
+    w.begin_request(.Announce, "rtsp://ingest.local:554/cam1", .V1_0)?
+    w.header_cseq(1u32)
+    w.header_content_type("application/sdp")
+    w.finish_body(sdp)?
+
+    w.begin_request(.Record, "rtsp://ingest.local:554/cam1", .V1_0)?
+    w.header_cseq(2u32)
+    w.header(.Range, "npt=0.000-")?
+    w.header_session("REC01", .None)
+    w.finish_empty()?
+
+    let it: MessageStreamIter = MessageStreamIter.new(w.as_bytes())
+    let .Some(m1) = it.next()? else { assert false; return }
+    match m1 {
+        .Request(req) => {
+            assert req.method == .Announce
+            assert std.bytes.eq(req.body(), sdp)
+        },
+        _ => assert false,
+    }
+    let .Some(m2) = it.next()? else { assert false; return }
+    match m2 {
+        .Request(req) => {
+            assert req.method == .Record
+            assert req.range()? is .Some(.Npt(.From(_)))
+        },
+        _ => assert false,
+    }
+    assert it.next()? is .None
+}
+
+test "parse_empty_headers_and_empty_reason_phrase" {
+    let req_raw: [u8] = "OPTIONS * RTSP/2.0\r\n\r\n"
+    let p1: (MessageView, u64) = expect_complete(parse_message(req_raw))
+    assert p1.1 == req_raw.len()
+    match p1.0 {
+        .Request(req) => {
+            assert req.headers_raw().len() == 0u64
+            let hit: HeaderIter = req.headers()
+            assert hit.next() is .None
+            assert req.cseq()? is .None
+        },
+        _ => assert false,
+    }
+
+    let resp_raw: [u8] = "RTSP/2.0 200 \r\n\r\n"
+    let p2: (MessageView, u64) = expect_complete(parse_message(resp_raw))
+    assert p2.1 == resp_raw.len()
+    match p2.0 {
+        .Response(resp) => {
+            assert resp.status == STATUS_OK
+            assert resp.reason().len() == 0u64
+            assert resp.headers_raw().len() == 0u64
+        },
+        _ => assert false,
+    }
+}
+
+test "parse_message_stream_iter_next_status_partial_and_truncated_error" {
+    let buf: [u8] = "$0\x00\x02ABOPTIONS * RTSP/2.0\r\nCSeq: 1"
+    // Build exact binary: $ ch=0 len=2 "AB" followed by truncated request
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_byte(0x24u8)
+    b.push_byte(0u8)
+    b.push_u16_be(2u16)
+    b.push_str("AB")
+    b.push_str("OPTIONS * RTSP/2.0\r\nCSeq: 1")
+    let _ = buf
+
+    let it: MessageStreamIter = MessageStreamIter.new(b.view_of())
+    match it.next_status() {
+        .Complete { message, consumed } => {
+            assert consumed == 6u64
+            assert message is .Data(_)
+        },
+        _ => assert false,
+    }
+    assert it.position() == 6u64
+    assert it.remaining().len() == b.len() - 6u64
+    assert !it.is_empty()
+
+    // next_status sees Incomplete without advancing position
+    assert it.next_status() is .Incomplete { .. }
+    assert it.position() == 6u64
+
+    // Strict .next() fails with UnexpectedEndOfStream on truncated tail
+    let got_eof: bool = false
+    let _ = it.next() catch {
+        RtspError.UnexpectedEndOfStream { offset, .. } => {
+            assert offset == 6u64
+            got_eof = true
+            .None
+        },
+        _ => {
+            assert false
+            .None
+        },
+    }
+    assert got_eof
+}
+
+test "parse_header_lookup_last_value_wins_and_case_insensitive_custom" {
+    let raw: [u8] = "RTSP/1.0 200 OK\r\nCSeq: 1\r\nServer: First\r\nserver: Second\r\nX-Onvif-Tag: alpha\r\n\r\n"
+    let p: (MessageView, u64) = expect_complete(parse_message(raw))
+    assert p.1 == raw.len()
+    match p.0 {
+        .Response(resp) => {
+            let .Some(srv) = resp.header(.Server) else { assert false; return }
+            assert std.bytes.eq(srv, "Second")
+            let .Some(tag) = resp.header_bytes("x-onvif-tag") else { assert false; return }
+            assert std.bytes.eq(tag, "alpha")
+            assert resp.header(.Session) is .None
+        },
+        _ => assert false,
+    }
+}
+
+test "parse_valid_utf8_multibyte_and_reject_surrogate_utf8" {
+    // Valid 2-byte (é = C3 A9), 3-byte (€ = E2 82 AC), 4-byte (🎥 = F0 9F 8E A5)
+    let ok: std.bytes.Bytes = std.bytes.Bytes.new()
+    ok.push_str("RTSP/2.0 200 ")
+    ok.push_bytes([0xC3u8, 0xA9u8, 0x20u8, 0xE2u8, 0x82u8, 0xACu8, 0x20u8, 0xF0u8, 0x9Fu8, 0x8Eu8, 0xA5u8])
+    ok.push_str("\r\nCSeq: 1\r\n\r\n")
+    let p: (MessageView, u64) = expect_complete(parse_message(ok.view_of()))
+    assert p.1 == ok.len()
+    match p.0 {
+        .Response(resp) => assert resp.reason().len() == 11u64,
+        _ => assert false,
+    }
+
+    // Invalid UTF-16 surrogate ED A0 80 in UTF-8
+    let bad: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad.push_str("RTSP/2.0 200 ")
+    bad.push_bytes([0xEDu8, 0xA0u8, 0x80u8])
+    bad.push_str("\r\n\r\n")
+    assert expect_invalid(parse_message(bad.view_of())) is .InvalidUtf8 { .. }
+}

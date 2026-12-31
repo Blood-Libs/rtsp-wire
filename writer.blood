@@ -1,0 +1,681 @@
+/// Canonical RTSP 1.0 / 2.0 wire serializers:
+/// - `RtspWriter` (reusable heap buffer over `std.bytes.Bytes`) with automatic `Content-Length`
+/// - `SliceRtspWriter` & `write_*_into_slice` (zero-allocation `@budget(max_heap_allocs: 0)`
+///   encoders writing directly into caller-owned `mut [u8]` buffers).
+namespace rtsp_wire
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc ASCII Decimal Formatting Helpers
+// ---------------------------------------------------------------------------
+
+priv fn u64_decimal_len(v: u64) -> u64 {
+    if v == 0u64 {
+        return 1u64
+    }
+    let tmp: u64 = v
+    let digits: u64 = 0u64
+    while tmp > 0u64 {
+        tmp = tmp / 10u64
+        digits += 1u64
+    }
+    digits
+}
+
+priv fn write_u64_decimal_slice(mut dst: [u8], pos: u64, v: u64) -> u64 fails { RtspError } {
+    let dlen: u64 = u64_decimal_len(v)
+    if dst.len() < pos || dst.len() - pos < dlen {
+        fail .BufferTooSmall { needed: pos + dlen, capacity: dst.len() }
+    }
+    if v == 0u64 {
+        dst[pos] = 48u8
+        return pos + 1u64
+    }
+    let tmp: u64 = v
+    let idx: u64 = pos + dlen
+    while tmp > 0u64 {
+        idx -= 1u64
+        dst[idx] = (48u64 + (tmp % 10u64)).to_u8()
+        tmp = tmp / 10u64
+    }
+    pos + dlen
+}
+
+priv fn write_u16_3digits_slice(mut dst: [u8], pos: u64, code: u16) -> u64 fails { RtspError } {
+    if code > 999u16 {
+        fail .InvalidStatusCode { offset: 0u64 }
+    }
+    if dst.len() < pos || dst.len() - pos < 3u64 {
+        fail .BufferTooSmall { needed: pos + 3u64, capacity: dst.len() }
+    }
+    dst[pos] = (48u16 + (code / 100u16)).to_u8()
+    dst[pos + 1u64] = (48u16 + ((code / 10u16) % 10u16)).to_u8()
+    dst[pos + 2u64] = (48u16 + (code % 10u16)).to_u8()
+    pos + 3u64
+}
+
+priv fn push_u64_decimal(mut buf: std.bytes.Bytes, v: u64) {
+    let tmp_arr: [u8; 20] = [0u8; 20]
+    let dlen: u64 = u64_decimal_len(v)
+    if v == 0u64 {
+        buf.push_byte(48u8)
+        return
+    }
+    let tmp: u64 = v
+    let idx: u64 = dlen
+    while tmp > 0u64 {
+        idx -= 1u64
+        tmp_arr[idx] = (48u64 + (tmp % 10u64)).to_u8()
+        tmp = tmp / 10u64
+    }
+    buf.push_bytes(tmp_arr[0u64..dlen])
+}
+
+priv fn push_status_code_3(mut buf: std.bytes.Bytes, code: StatusCode) fails { RtspError } {
+    if code.raw > 999u16 {
+        fail .InvalidStatusCode { offset: 0u64 }
+    }
+    buf.push_byte((48u16 + (code.raw / 100u16)).to_u8())
+    buf.push_byte((48u16 + ((code.raw / 10u16) % 10u16)).to_u8())
+    buf.push_byte((48u16 + (code.raw % 10u16)).to_u8())
+}
+
+@inline
+priv fn slice_append(mut dst: [u8], pos: u64, src: [u8]) -> u64 fails { RtspError } {
+    let slen: u64 = src.len()
+    if dst.len() < pos || dst.len() - pos < slen {
+        fail .BufferTooSmall { needed: pos + slen, capacity: dst.len() }
+    }
+    if slen > 0u64 {
+        let _ = std.slice.copy_bytes(mut dst[pos..pos + slen], src)
+    }
+    pos + slen
+}
+
+@inline
+priv fn slice_append_byte(mut dst: [u8], pos: u64, b: u8) -> u64 fails { RtspError } {
+    if dst.len() <= pos {
+        fail .BufferTooSmall { needed: pos + 1u64, capacity: dst.len() }
+    }
+    dst[pos] = b
+    pos + 1u64
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Slice Helpers (`write_*_into_slice`)
+// ---------------------------------------------------------------------------
+
+/// Write an interleaved binary `$` data frame into `dst` starting at offset `0`.
+/// Returns total bytes written (`4 + payload.len()`).
+@inline
+pub fn write_data_into_slice(
+    mut dst: [u8],
+    channel_id: u8,
+    payload: [u8],
+) -> u64 fails { RtspError } {
+    let plen: u64 = payload.len()
+    if plen > MAX_INTERLEAVED_PAYLOAD_LEN {
+        fail .DataTooLarge { len: plen }
+    }
+    let total: u64 = INTERLEAVED_HEADER_LEN + plen
+    if dst.len() < total {
+        fail .BufferTooSmall { needed: total, capacity: dst.len() }
+    }
+    dst[0u64] = INTERLEAVED_MAGIC
+    dst[1u64] = channel_id
+    std.bytes.store_u16_be_slice(mut dst, 2u64, plen.to_u16())
+    if plen > 0u64 {
+        let _ = std.slice.copy_bytes(mut dst[4u64..total], payload)
+    }
+    total
+}
+
+/// Write a complete `RequestView` canonically into `dst`, returning bytes written (0 heap allocs).
+pub fn write_request_view_into_slice(
+    mut dst: [u8],
+    req: RequestView,
+) -> u64 fails { RtspError } {
+    let p: u64 = 0u64
+    p = slice_append(mut dst, p, req.method_raw())?
+    p = slice_append_byte(mut dst, p, 32u8)?
+    p = slice_append(mut dst, p, req.uri())?
+    p = slice_append_byte(mut dst, p, 32u8)?
+    p = slice_append(mut dst, p, req.version.as_str())?
+    p = slice_append(mut dst, p, "\r\n")?
+
+    let body: [u8] = req.body()
+    let has_cl: bool = false
+    let it: HeaderIter = req.headers()
+    loop {
+        let .Some(h) = it.next() else { break }
+        if h.kind() == .ContentLength {
+            has_cl = true
+        }
+        p = slice_append(mut dst, p, h.name)?
+        p = slice_append(mut dst, p, ": ")?
+        p = slice_append(mut dst, p, h.value)?
+        p = slice_append(mut dst, p, "\r\n")?
+    }
+    if body.len() > 0u64 && !has_cl {
+        p = slice_append(mut dst, p, "Content-Length: ")?
+        p = write_u64_decimal_slice(mut dst, p, body.len())?
+        p = slice_append(mut dst, p, "\r\n")?
+    }
+    p = slice_append(mut dst, p, "\r\n")?
+    p = slice_append(mut dst, p, body)?
+    p
+}
+
+/// Write a complete `ResponseView` canonically into `dst`, returning bytes written (0 heap allocs).
+pub fn write_response_view_into_slice(
+    mut dst: [u8],
+    resp: ResponseView,
+) -> u64 fails { RtspError } {
+    let p: u64 = 0u64
+    p = slice_append(mut dst, p, resp.version.as_str())?
+    p = slice_append_byte(mut dst, p, 32u8)?
+    p = write_u16_3digits_slice(mut dst, p, resp.status.raw)?
+    p = slice_append_byte(mut dst, p, 32u8)?
+    p = slice_append(mut dst, p, resp.reason())?
+    p = slice_append(mut dst, p, "\r\n")?
+
+    let body: [u8] = resp.body()
+    let has_cl: bool = false
+    let it: HeaderIter = resp.headers()
+    loop {
+        let .Some(h) = it.next() else { break }
+        if h.kind() == .ContentLength {
+            has_cl = true
+        }
+        p = slice_append(mut dst, p, h.name)?
+        p = slice_append(mut dst, p, ": ")?
+        p = slice_append(mut dst, p, h.value)?
+        p = slice_append(mut dst, p, "\r\n")?
+    }
+    if body.len() > 0u64 && !has_cl {
+        p = slice_append(mut dst, p, "Content-Length: ")?
+        p = write_u64_decimal_slice(mut dst, p, body.len())?
+        p = slice_append(mut dst, p, "\r\n")?
+    }
+    p = slice_append(mut dst, p, "\r\n")?
+    p = slice_append(mut dst, p, body)?
+    p
+}
+
+/// Re-serialize any `MessageView` (`Request`, `Response`, or `Data`) into `dst` (0 heap allocs).
+pub fn write_message_view_into_slice(
+    mut dst: [u8],
+    msg: MessageView,
+) -> u64 fails { RtspError } {
+    match msg {
+        .Request(r) => write_request_view_into_slice(mut dst, r)?,
+        .Response(r) => write_response_view_into_slice(mut dst, r)?,
+        .Data(d) => write_data_into_slice(mut dst, d.channel_id, d.payload)?,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SliceRtspWriter (Zero-Alloc Streaming Message Builder into caller mut [u8])
+// ---------------------------------------------------------------------------
+
+/// Streaming zero-allocation RTSP message writer writing directly into a caller-provided `mut [u8]`.
+@derive(Copy, Eq, Show)
+pub struct SliceRtspWriter {
+    priv pos: u64
+    priv declared_cl: Option<u64>
+}
+
+/// Create a new `SliceRtspWriter` starting at byte offset `0`.
+@inline(always)
+pub fn SliceRtspWriter.new() -> SliceRtspWriter {
+    SliceRtspWriter { pos: 0u64, declared_cl: .None }
+}
+
+/// Number of bytes written into the destination slice so far.
+@inline(always)
+pub fn SliceRtspWriter.len(w: SliceRtspWriter) -> u64 {
+    w.pos
+}
+
+/// Begin an RTSP request using a standard `Method` (for extension methods, use `begin_request_raw`).
+pub fn SliceRtspWriter.begin_request(
+    mut w: SliceRtspWriter,
+    mut dst: [u8],
+    method: Method,
+    uri: [u8],
+    version: Version,
+) fails { RtspError } {
+    w.begin_request_raw(mut dst, method.as_str(), uri, version)?
+}
+
+/// Begin an RTSP request using arbitrary raw method token bytes.
+pub fn SliceRtspWriter.begin_request_raw(
+    mut w: SliceRtspWriter,
+    mut dst: [u8],
+    method_raw: [u8],
+    uri: [u8],
+    version: Version,
+) fails { RtspError } {
+    if !is_valid_token(method_raw) {
+        fail .InvalidMethod { offset: 0u64 }
+    }
+    if uri.len() == 0u64 {
+        fail .InvalidUri { offset: 0u64 }
+    }
+    let p: u64 = w.pos
+    p = slice_append(mut dst, p, method_raw)?
+    p = slice_append_byte(mut dst, p, 32u8)?
+    p = slice_append(mut dst, p, uri)?
+    p = slice_append_byte(mut dst, p, 32u8)?
+    p = slice_append(mut dst, p, version.as_str())?
+    p = slice_append(mut dst, p, "\r\n")?
+    w.pos = p
+    w.declared_cl = .None
+}
+
+/// Begin an RTSP response with explicit reason phrase bytes.
+pub fn SliceRtspWriter.begin_response(
+    mut w: SliceRtspWriter,
+    mut dst: [u8],
+    version: Version,
+    status: StatusCode,
+    reason: [u8],
+) fails { RtspError } {
+    let p: u64 = w.pos
+    p = slice_append(mut dst, p, version.as_str())?
+    p = slice_append_byte(mut dst, p, 32u8)?
+    p = write_u16_3digits_slice(mut dst, p, status.raw)?
+    p = slice_append_byte(mut dst, p, 32u8)?
+    p = slice_append(mut dst, p, reason)?
+    p = slice_append(mut dst, p, "\r\n")?
+    w.pos = p
+    w.declared_cl = .None
+}
+
+/// Write a standard RTSP header (`Name: value\r\n`).
+pub fn SliceRtspWriter.header(
+    mut w: SliceRtspWriter,
+    mut dst: [u8],
+    name: HeaderName,
+    value: [u8],
+) fails { RtspError } {
+    w.header_raw(mut dst, name.as_str(), value)?
+}
+
+/// Write a raw RTSP header (`name: value\r\n`), tracking `Content-Length` if provided.
+pub fn SliceRtspWriter.header_raw(
+    mut w: SliceRtspWriter,
+    mut dst: [u8],
+    name: [u8],
+    value: [u8],
+) fails { RtspError } {
+    if !is_valid_token(name) {
+        fail .InvalidHeaderName { offset: 0u64 }
+    }
+    if name.len() == 14u64 && eq_ignore_ascii_case(name, "content-length") {
+        let .Some(cl) = parse_u64_digits(trim_ows(value)) else {
+            fail .InvalidContentLength { offset: 0u64 }
+        }
+        w.declared_cl = .Some(cl)
+    }
+    let p: u64 = w.pos
+    p = slice_append(mut dst, p, name)?
+    p = slice_append(mut dst, p, ": ")?
+    p = slice_append(mut dst, p, value)?
+    p = slice_append(mut dst, p, "\r\n")?
+    w.pos = p
+}
+
+/// Write `CSeq: <cseq>\r\n` without allocating.
+pub fn SliceRtspWriter.header_cseq(
+    mut w: SliceRtspWriter,
+    mut dst: [u8],
+    cseq: u32,
+) fails { RtspError } {
+    let p: u64 = w.pos
+    p = slice_append(mut dst, p, "CSeq: ")?
+    p = write_u64_decimal_slice(mut dst, p, cseq.to_u64())?
+    p = slice_append(mut dst, p, "\r\n")?
+    w.pos = p
+}
+
+/// Write `Session: <id>[;timeout=<secs>]\r\n` without allocating.
+pub fn SliceRtspWriter.header_session(
+    mut w: SliceRtspWriter,
+    mut dst: [u8],
+    id: [u8],
+    timeout: Option<u32>,
+) fails { RtspError } {
+    let p: u64 = w.pos
+    p = slice_append(mut dst, p, "Session: ")?
+    p = slice_append(mut dst, p, id)?
+    match timeout {
+        .Some(t) => {
+            p = slice_append(mut dst, p, ";timeout=")?
+            p = write_u64_decimal_slice(mut dst, p, t.to_u64())?
+        },
+        .None => (),
+    }
+    p = slice_append(mut dst, p, "\r\n")?
+    w.pos = p
+}
+
+/// Finish the current request/response with an empty body.
+pub fn SliceRtspWriter.finish_empty(
+    mut w: SliceRtspWriter,
+    mut dst: [u8],
+) fails { RtspError } {
+    match w.declared_cl {
+        .Some(cl) => {
+            if cl != 0u64 {
+                fail .ContentLengthMismatch { declared: cl, actual: 0u64 }
+            }
+        },
+        .None => (),
+    }
+    w.pos = slice_append(mut dst, w.pos, "\r\n")?
+    w.declared_cl = .None
+}
+
+/// Finish the current request/response with `body`, emitting `Content-Length` automatically if needed.
+pub fn SliceRtspWriter.finish_body(
+    mut w: SliceRtspWriter,
+    mut dst: [u8],
+    body: [u8],
+) fails { RtspError } {
+    let blen: u64 = body.len()
+    let p: u64 = w.pos
+    match w.declared_cl {
+        .Some(cl) => {
+            if cl != blen {
+                fail .ContentLengthMismatch { declared: cl, actual: blen }
+            }
+        },
+        .None => {
+            if blen > 0u64 {
+                p = slice_append(mut dst, p, "Content-Length: ")?
+                p = write_u64_decimal_slice(mut dst, p, blen)?
+                p = slice_append(mut dst, p, "\r\n")?
+            }
+        },
+    }
+    p = slice_append(mut dst, p, "\r\n")?
+    p = slice_append(mut dst, p, body)?
+    w.pos = p
+    w.declared_cl = .None
+}
+
+/// Append an interleaved binary `$` data frame directly at the current offset in `dst`.
+pub fn SliceRtspWriter.write_data(
+    mut w: SliceRtspWriter,
+    mut dst: [u8],
+    channel_id: u8,
+    payload: [u8],
+) fails { RtspError } {
+    let plen: u64 = payload.len()
+    if plen > MAX_INTERLEAVED_PAYLOAD_LEN {
+        fail .DataTooLarge { len: plen }
+    }
+    let p: u64 = w.pos
+    let total: u64 = INTERLEAVED_HEADER_LEN + plen
+    if dst.len() < p || dst.len() - p < total {
+        fail .BufferTooSmall { needed: p + total, capacity: dst.len() }
+    }
+    dst[p] = INTERLEAVED_MAGIC
+    dst[p + 1u64] = channel_id
+    std.bytes.store_u16_be_slice(mut dst, p + 2u64, plen.to_u16())
+    if plen > 0u64 {
+        let _ = std.slice.copy_bytes(mut dst[p + 4u64..p + total], payload)
+    }
+    w.pos = p + total
+}
+
+// ---------------------------------------------------------------------------
+// RtspWriter (Owned Reusable Serializer over std.bytes.Bytes)
+// ---------------------------------------------------------------------------
+
+/// Reusable canonical RTSP 1.0 / 2.0 serializer backed by `std.bytes.Bytes`.
+/// Can emit single messages or concatenate complete interleaved RTSP streams.
+pub struct RtspWriter {
+    priv buf: std.bytes.Bytes
+    priv declared_cl: Option<u64>
+}
+
+/// Create a new `RtspWriter` with default initial capacity (`256` bytes).
+pub fn RtspWriter.new() -> RtspWriter {
+    RtspWriter.with_capacity(256u64)
+}
+
+/// Create a new `RtspWriter` preallocating `cap` bytes.
+pub fn RtspWriter.with_capacity(cap: u64) -> RtspWriter {
+    RtspWriter {
+        buf: std.bytes.Bytes.with_capacity(cap),
+        declared_cl: .None,
+    }
+}
+
+/// Clear buffered bytes in place without freeing the underlying capacity.
+pub fn RtspWriter.clear(mut w: RtspWriter) {
+    w.buf.clear()
+    w.declared_cl = .None
+}
+
+/// Current serialized byte length.
+@inline(always)
+pub fn RtspWriter.len(w: RtspWriter) -> u64 {
+    w.buf.len()
+}
+
+/// Borrow the serialized bytes written so far.
+@inline(always)
+pub fn RtspWriter.as_bytes(w: RtspWriter) -> [u8] {
+    w.buf.view_of()
+}
+
+/// Consume the writer and return its backing `Vec<u8>` with zero extra copy.
+pub fn RtspWriter.into_vec(move w: RtspWriter) -> Vec<u8> {
+    match move w {
+        RtspWriter { buf, .. } => buf.into_vec(),
+    }
+}
+
+/// Begin an RTSP request using a standard `Method`.
+pub fn RtspWriter.begin_request(
+    mut w: RtspWriter,
+    method: Method,
+    uri: [u8],
+    version: Version,
+) fails { RtspError } {
+    w.begin_request_raw(method.as_str(), uri, version)?
+}
+
+/// Begin an RTSP request using arbitrary raw method token bytes.
+pub fn RtspWriter.begin_request_raw(
+    mut w: RtspWriter,
+    method_raw: [u8],
+    uri: [u8],
+    version: Version,
+) fails { RtspError } {
+    if !is_valid_token(method_raw) {
+        fail .InvalidMethod { offset: 0u64 }
+    }
+    if uri.len() == 0u64 {
+        fail .InvalidUri { offset: 0u64 }
+    }
+    w.buf.push_bytes(method_raw)
+    w.buf.push_byte(32u8)
+    w.buf.push_bytes(uri)
+    w.buf.push_byte(32u8)
+    w.buf.push_str(version.as_str())
+    w.buf.push_str("\r\n")
+    w.declared_cl = .None
+}
+
+/// Begin an RTSP response using the standard default reason phrase for `status`.
+pub fn RtspWriter.begin_response_default(
+    mut w: RtspWriter,
+    version: Version,
+    status: StatusCode,
+) fails { RtspError } {
+    w.begin_response(version, status, status.reason_phrase())?
+}
+
+/// Begin an RTSP response with an explicit reason phrase.
+pub fn RtspWriter.begin_response(
+    mut w: RtspWriter,
+    version: Version,
+    status: StatusCode,
+    reason: [u8],
+) fails { RtspError } {
+    w.buf.push_str(version.as_str())
+    w.buf.push_byte(32u8)
+    push_status_code_3(mut w.buf, status)?
+    w.buf.push_byte(32u8)
+    w.buf.push_bytes(reason)
+    w.buf.push_str("\r\n")
+    w.declared_cl = .None
+}
+
+/// Append a canonical RTSP header (`Name: value\r\n`).
+pub fn RtspWriter.header(mut w: RtspWriter, name: HeaderName, value: [u8]) fails { RtspError } {
+    w.header_raw(name.as_str(), value)?
+}
+
+/// Append a raw RTSP header (`name: value\r\n`).
+pub fn RtspWriter.header_raw(mut w: RtspWriter, name: [u8], value: [u8]) fails { RtspError } {
+    if !is_valid_token(name) {
+        fail .InvalidHeaderName { offset: 0u64 }
+    }
+    if name.len() == 14u64 && eq_ignore_ascii_case(name, "content-length") {
+        let .Some(cl) = parse_u64_digits(trim_ows(value)) else {
+            fail .InvalidContentLength { offset: 0u64 }
+        }
+        w.declared_cl = .Some(cl)
+    }
+    w.buf.push_bytes(name)
+    w.buf.push_str(": ")
+    w.buf.push_bytes(value)
+    w.buf.push_str("\r\n")
+}
+
+/// Append `CSeq: <cseq>\r\n`.
+pub fn RtspWriter.header_cseq(mut w: RtspWriter, cseq: u32) {
+    w.buf.push_str("CSeq: ")
+    push_u64_decimal(mut w.buf, cseq.to_u64())
+    w.buf.push_str("\r\n")
+}
+
+/// Append `Session: <id>[;timeout=<secs>]\r\n`.
+pub fn RtspWriter.header_session(mut w: RtspWriter, id: [u8], timeout: Option<u32>) {
+    w.buf.push_str("Session: ")
+    w.buf.push_bytes(id)
+    match timeout {
+        .Some(t) => {
+            w.buf.push_str(";timeout=")
+            push_u64_decimal(mut w.buf, t.to_u64())
+        },
+        .None => (),
+    }
+    w.buf.push_str("\r\n")
+}
+
+/// Append `Content-Type: <ct>\r\n`.
+pub fn RtspWriter.header_content_type(mut w: RtspWriter, ct: [u8]) {
+    w.buf.push_str("Content-Type: ")
+    w.buf.push_bytes(ct)
+    w.buf.push_str("\r\n")
+}
+
+/// Append a numeric header (`Name: <value>\r\n`).
+pub fn RtspWriter.header_u64(mut w: RtspWriter, name: HeaderName, value: u64) {
+    if name == .ContentLength {
+        w.declared_cl = .Some(value)
+    }
+    w.buf.push_str(name.as_str())
+    w.buf.push_str(": ")
+    push_u64_decimal(mut w.buf, value)
+    w.buf.push_str("\r\n")
+}
+
+/// Finish the current request or response with an empty body.
+pub fn RtspWriter.finish_empty(mut w: RtspWriter) fails { RtspError } {
+    match w.declared_cl {
+        .Some(cl) => {
+            if cl != 0u64 {
+                fail .ContentLengthMismatch { declared: cl, actual: 0u64 }
+            }
+        },
+        .None => (),
+    }
+    w.buf.push_str("\r\n")
+    w.declared_cl = .None
+}
+
+/// Finish the current request or response with `body`, emitting `Content-Length` automatically
+/// whenever `body` is non-empty and `Content-Length` was not already written.
+pub fn RtspWriter.finish_body(mut w: RtspWriter, body: [u8]) fails { RtspError } {
+    let blen: u64 = body.len()
+    match w.declared_cl {
+        .Some(cl) => {
+            if cl != blen {
+                fail .ContentLengthMismatch { declared: cl, actual: blen }
+            }
+        },
+        .None => {
+            if blen > 0u64 {
+                w.buf.push_str("Content-Length: ")
+                push_u64_decimal(mut w.buf, blen)
+                w.buf.push_str("\r\n")
+            }
+        },
+    }
+    w.buf.push_str("\r\n")
+    if blen > 0u64 {
+        w.buf.push_bytes(body)
+    }
+    w.declared_cl = .None
+}
+
+/// Append an interleaved binary `$` data frame (`$ <channel_id:u8> <len:u16_be> <payload>`).
+pub fn RtspWriter.write_data(
+    mut w: RtspWriter,
+    channel_id: u8,
+    payload: [u8],
+) fails { RtspError } {
+    let plen: u64 = payload.len()
+    if plen > MAX_INTERLEAVED_PAYLOAD_LEN {
+        fail .DataTooLarge { len: plen }
+    }
+    w.buf.push_byte(INTERLEAVED_MAGIC)
+    w.buf.push_byte(channel_id)
+    w.buf.push_u16_be(plen.to_u16())
+    if plen > 0u64 {
+        w.buf.push_bytes(payload)
+    }
+}
+
+/// Append a canonical serialization of any parsed `MessageView`.
+pub fn RtspWriter.write_message_view(mut w: RtspWriter, msg: MessageView) fails { RtspError } {
+    match msg {
+        .Request(req) => {
+            w.begin_request_raw(req.method_raw(), req.uri(), req.version)?
+            let it: HeaderIter = req.headers()
+            loop {
+                let .Some(h) = it.next() else { break }
+                w.header_raw(h.name, h.value)?
+            }
+            w.finish_body(req.body())?
+        },
+        .Response(resp) => {
+            w.begin_response(resp.version, resp.status, resp.reason())?
+            let it: HeaderIter = resp.headers()
+            loop {
+                let .Some(h) = it.next() else { break }
+                w.header_raw(h.name, h.value)?
+            }
+            w.finish_body(resp.body())?
+        },
+        .Data(d) => {
+            w.write_data(d.channel_id, d.payload)?
+        },
+    }
+}

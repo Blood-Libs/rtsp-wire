@@ -1,0 +1,522 @@
+/// Writer round-trip tests, `@budget(max_heap_allocs: 0)` proofs across the full zero-alloc
+/// streaming parser + typed header + slice re-encoding pipeline, and `std.Tape` property / fuzz tests.
+namespace rtsp_wire
+
+test "writer_roundtrip_request_response_and_data" {
+    let w: RtspWriter = RtspWriter.new()
+    w.begin_request(.SetParameter, "rtsp://example.com:554/stream0", .V2_0)?
+    w.header_cseq(7u32)
+    w.header_content_type("text/parameters")
+    w.finish_body("barparam: barstuff")?
+
+    let expected_wire: [u8] = "SET_PARAMETER rtsp://example.com:554/stream0 RTSP/2.0\r\nCSeq: 7\r\nContent-Type: text/parameters\r\nContent-Length: 18\r\n\r\nbarparam: barstuff"
+    assert std.bytes.eq(w.as_bytes(), expected_wire)
+
+    // Parse back and re-encode via write_message_view
+    match parse_message(w.as_bytes()) {
+        .Complete { message, consumed } => {
+            assert consumed == w.len()
+            let w2: RtspWriter = RtspWriter.new()
+            w2.write_message_view(message)?
+            assert std.bytes.eq(w2.as_bytes(), expected_wire)
+        },
+        _ => assert false,
+    }
+}
+
+test "writer_errors_content_length_mismatch_data_too_large_and_buffer_too_small" {
+    // Content-Length mismatch
+    let w: RtspWriter = RtspWriter.new()
+    w.begin_request(.SetParameter, "rtsp://example.com/test", .V2_0)?
+    w.header_u64(.ContentLength, 100u64)
+    let got_mismatch: bool = false
+    w.finish_body("abc") catch {
+        RtspError.ContentLengthMismatch { declared, actual } => {
+            assert declared == 100u64
+            assert actual == 3u64
+            got_mismatch = true
+        },
+        _ => assert false,
+    }
+    assert got_mismatch
+
+    // DataTooLarge (> 65535 bytes)
+    let big: Vec<u8> = Vec.with_capacity<u8>(65536u64)
+    let i: u64 = 0u64
+    while i < 65536u64 {
+        big.push(0u8)
+        i += 1u64
+    }
+    let got_too_large: bool = false
+    let w2: RtspWriter = RtspWriter.new()
+    w2.write_data(0u8, big.view_of()) catch {
+        RtspError.DataTooLarge { len } => {
+            assert len == 65536u64
+            got_too_large = true
+        },
+        _ => assert false,
+    }
+    assert got_too_large
+
+    // BufferTooSmall in slice writer
+    let tiny: [u8; 3] = [0u8; 3]
+    let got_small: bool = false
+    let _ = write_data_into_slice(mut tiny, 0u8, [1u8, 2u8]) catch {
+        RtspError.BufferTooSmall { needed, capacity } => {
+            assert needed == 6u64
+            assert capacity == 3u64
+            got_small = true
+            0u64
+        },
+        _ => {
+            assert false
+            0u64
+        },
+    }
+    assert got_small
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_full_rtsp_session_pipeline(stream: [u8]) -> u64 fails { RtspError } {
+    let it: MessageStreamIter = MessageStreamIter.new(stream)
+    let acc: u64 = 0u64
+    let scratch: [u8; 2048] = [0u8; 2048]
+
+    loop {
+        let .Some(msg) = it.next()? else { break }
+        match msg {
+            .Request(req) => {
+                acc += req.method.to_u8().to_u64() + req.version.to_u8().to_u64() + req.uri().len()
+                let hit: HeaderIter = req.headers()
+                loop {
+                    let .Some(h) = hit.next() else { break }
+                    acc += h.name.len() + h.value.len()
+                }
+                match req.cseq()? {
+                    .Some(c) => acc += c.value.to_u64(),
+                    .None => (),
+                }
+                match req.session()? {
+                    .Some(s) => acc += s.id.len(),
+                    .None => (),
+                }
+                match req.transports() {
+                    .Some(tit0) => {
+                        let tit: TransportIter = tit0
+                        loop {
+                            let .Some(tv) = tit.next()? else { break }
+                            acc += tv.spec_raw().len()
+                        }
+                    },
+                    .None => (),
+                }
+                match req.range()? {
+                    .Some(_) => acc += 1u64,
+                    .None => (),
+                }
+                let wrote: u64 = write_message_view_into_slice(mut scratch, msg)?
+                acc += wrote
+            },
+            .Response(resp) => {
+                acc += resp.status.raw.to_u64() + resp.reason().len() + resp.body().len()
+                let hit: HeaderIter = resp.headers()
+                loop {
+                    let .Some(h) = hit.next() else { break }
+                    acc += h.name.len() + h.value.len()
+                }
+                match resp.session()? {
+                    .Some(s) => acc += s.id.len() + (s.timeout ?? 0u32).to_u64(),
+                    .None => (),
+                }
+                match resp.transports() {
+                    .Some(tit0) => {
+                        let tit: TransportIter = tit0
+                        loop {
+                            let .Some(tv) = tit.next()? else { break }
+                            acc += (tv.ssrc() ?? 0u32).to_u64() & 0xFFFFu64
+                        }
+                    },
+                    .None => (),
+                }
+                match resp.rtp_info() {
+                    .Some(rit0) => {
+                        let rit: RtpInfoIter = rit0
+                        loop {
+                            let .Some(ri) = rit.next()? else { break }
+                            acc += ri.url.len() + (ri.seq ?? 0u16).to_u64()
+                        }
+                    },
+                    .None => (),
+                }
+                match resp.public_methods() {
+                    .Some(pit0) => {
+                        let pit: PublicIter = pit0
+                        loop {
+                            let .Some(pm) = pit.next() else { break }
+                            acc += pm.raw.len()
+                        }
+                    },
+                    .None => (),
+                }
+                let wrote: u64 = write_message_view_into_slice(mut scratch, msg)?
+                acc += wrote
+            },
+            .Data(d) => {
+                acc += d.channel_id.to_u64() + d.payload.len()
+                let wrote: u64 = write_data_into_slice(mut scratch, d.channel_id, d.payload)?
+                assert wrote == 4u64 + d.payload.len()
+                acc += wrote
+            },
+        }
+    }
+
+    // Also prove SliceRtspWriter zero-alloc encoding in the same budget
+    let sw: SliceRtspWriter = SliceRtspWriter.new()
+    sw.begin_request(mut scratch, .Play, "rtsp://cam.local/live", .V1_0)?
+    sw.header_cseq(mut scratch, 99u32)?
+    sw.header_session(mut scratch, "SESS01", .Some(60u32))?
+    sw.finish_empty(mut scratch)?
+    sw.write_data(mut scratch, 0u8, [0x80u8, 0x60u8, 0x00u8, 0x01u8])?
+    acc + sw.len()
+}
+
+test "zero_alloc_proof_stream_headers_typed_parsers_and_slice_encoder" {
+    let w: RtspWriter = RtspWriter.with_capacity(2048u64)
+
+    // 1. OPTIONS + 200 OK
+    w.begin_request(.Options, "rtsp://cam.local:554/stream0", .V1_0)?
+    w.header_cseq(1u32)
+    w.header(.UserAgent, "BloodRtsp/0.1")?
+    w.finish_empty()?
+
+    w.begin_response_default(.V1_0, STATUS_OK)?
+    w.header_cseq(1u32)
+    w.header(.Public, "OPTIONS, DESCRIBE, SETUP, PLAY, PAUSE, TEARDOWN")?
+    w.finish_empty()?
+
+    // 2. DESCRIBE + 200 OK with SDP
+    w.begin_request(.Describe, "rtsp://cam.local:554/stream0", .V1_0)?
+    w.header(.Accept, "application/sdp")?
+    w.header_cseq(2u32)
+    w.finish_empty()?
+
+    let sdp: str = "v=0\r\no=- 1 1 IN IP4 10.0.0.1\r\ns=Cam\r\nt=0 0\r\nm=video 0 RTP/AVP 96\r\na=control:track0\r\n"
+    w.begin_response_default(.V1_0, STATUS_OK)?
+    w.header_cseq(2u32)
+    w.header_content_type("application/sdp")
+    w.finish_body(sdp)?
+
+    // 3. SETUP + 200 OK
+    w.begin_request(.Setup, "rtsp://cam.local:554/stream0/track0", .V1_0)?
+    w.header_cseq(3u32)
+    w.header(.Transport, "RTP/AVP/TCP;unicast;interleaved=0-1")?
+    w.finish_empty()?
+
+    w.begin_response_default(.V1_0, STATUS_OK)?
+    w.header_cseq(3u32)
+    w.header_session("98765432", .Some(60u32))
+    w.header(.Transport, "RTP/AVP/TCP;unicast;interleaved=0-1;ssrc=AABBCCDD;mode=\"PLAY\"")?
+    w.finish_empty()?
+
+    // 4. PLAY + 200 OK with Range & RTP-Info
+    w.begin_request(.Play, "rtsp://cam.local:554/stream0", .V1_0)?
+    w.header_cseq(4u32)
+    w.header(.Range, "npt=0.000-120.500")?
+    w.header_session("98765432", .None)
+    w.finish_empty()?
+
+    w.begin_response_default(.V1_0, STATUS_OK)?
+    w.header_cseq(4u32)
+    w.header(.Range, "npt=0.000-120.500")?
+    w.header(.RtpInfo, "url=rtsp://cam.local:554/stream0/track0;seq=1000;rtptime=90000")?
+    w.header_session("98765432", .Some(60u32))
+    w.finish_empty()?
+
+    // 5. Interleaved RTP & RTCP packets
+    w.write_data(0u8, [0x80u8, 0x60u8, 0x03u8, 0xE8u8, 0x00u8, 0x01u8, 0x5Fu8, 0x90u8, 0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8])?
+    w.write_data(1u8, [0x80u8, 0xC8u8, 0x00u8, 0x06u8, 0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8])?
+
+    // 6. TEARDOWN + 200 OK
+    w.begin_request(.Teardown, "rtsp://cam.local:554/stream0", .V1_0)?
+    w.header_cseq(5u32)
+    w.header_session("98765432", .None)
+    w.finish_empty()?
+
+    w.begin_response_default(.V1_0, STATUS_OK)?
+    w.header_cseq(5u32)
+    w.finish_empty()?
+
+    // Traps immediately if ANY heap allocation occurs anywhere inside!
+    let res: u64 = zero_alloc_full_rtsp_session_pipeline(w.as_bytes())?
+    assert res > 0u64
+}
+
+priv fn tape_u8(mut t: std.Tape) -> u8 {
+    t.pick(256u64).to_u8()
+}
+
+test "property_tape_stream_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let methods: [Method; 12] = [
+        .Describe, .Announce, .GetParameter, .Options, .Pause, .Play,
+        .PlayNotify, .Record, .Redirect, .Setup, .SetParameter, .Teardown,
+    ]
+    let codes: [StatusCode; 6] = [
+        STATUS_OK, STATUS_CONTINUE, STATUS_BAD_REQUEST, STATUS_NOT_FOUND,
+        STATUS_SESSION_NOT_FOUND, STATUS_UNSUPPORTED_TRANSPORT,
+    ]
+
+    let count: u64 = 1u64 + t.pick(8u64)
+    let w: RtspWriter = RtspWriter.with_capacity(512u64)
+    let expected_kinds: Vec<u8> = Vec.with_capacity<u8>(count)
+
+    let i: u64 = 0u64
+    while i < count {
+        let kind: u64 = t.pick(3u64)
+        let ver: Version = if t.pick(2u64) == 0u64 { .V1_0 } else { .V2_0 }
+        if kind == 0u64 {
+            let m: Method = methods[t.pick(12u64)]
+            let uri: str = if t.pick(2u64) == 0u64 { "*" } else { "rtsp://host.local/media/track0" }
+            let blen: u64 = t.pick(24u64)
+            let body: Vec<u8> = Vec.with_capacity<u8>(blen)
+            let j: u64 = 0u64
+            while j < blen {
+                body.push((65u64 + t.pick(26u64)).to_u8())
+                j += 1u64
+            }
+            w.begin_request(m, uri, ver)?
+            w.header_cseq((i + 1u64).to_u32())
+            w.finish_body(body.view_of())?
+            expected_kinds.push(1u8)
+        } else if kind == 1u64 {
+            let sc: StatusCode = codes[t.pick(6u64)]
+            let blen: u64 = t.pick(32u64)
+            let body: Vec<u8> = Vec.with_capacity<u8>(blen)
+            let j: u64 = 0u64
+            while j < blen {
+                body.push((97u64 + t.pick(26u64)).to_u8())
+                j += 1u64
+            }
+            w.begin_response_default(ver, sc)?
+            w.header_cseq((i + 1u64).to_u32())
+            w.finish_body(body.view_of())?
+            expected_kinds.push(2u8)
+        } else {
+            let ch: u8 = tape_u8(mut t)
+            let plen: u64 = t.pick(48u64)
+            let pay: Vec<u8> = Vec.with_capacity<u8>(plen)
+            let j: u64 = 0u64
+            while j < plen {
+                pay.push(tape_u8(mut t))
+                j += 1u64
+            }
+            w.write_data(ch, pay.view_of())?
+            expected_kinds.push(3u8)
+        }
+        i += 1u64
+    }
+
+    let wire: [u8] = w.as_bytes()
+    let it: MessageStreamIter = MessageStreamIter.new(wire)
+    let seen: u64 = 0u64
+    loop {
+        let .Some(msg) = it.next()? else { break }
+        let tag: u8 = match msg {
+            .Request(_) => 1u8,
+            .Response(_) => 2u8,
+            .Data(_) => 3u8,
+        }
+        assert tag == expected_kinds[seen]
+        seen += 1u64
+    }
+    assert seen == count
+    assert it.is_empty()
+}
+
+test "fuzz_tape_arbitrary_bytes_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let n: u64 = t.pick(96u64)
+    let buf: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        buf.push(tape_u8(mut t))
+        i += 1u64
+    }
+    let slice: [u8] = buf.view_of()
+    let exercised: u64 = 0u64
+
+    // Never traps on arbitrary bytes in message parser or typed header parsers
+    match parse_message(slice) {
+        .Complete { message, consumed } => {
+            assert consumed <= n
+            match message {
+                .Request(req) => {
+                    let hit: HeaderIter = req.headers()
+                    loop {
+                        let .Some(_) = hit.next() else { break }
+                    }
+                },
+                .Response(resp) => {
+                    let hit: HeaderIter = resp.headers()
+                    loop {
+                        let .Some(_) = hit.next() else { break }
+                    }
+                },
+                .Data(d) => assert d.payload.len() <= n,
+            }
+            exercised += 1u64
+        },
+        .Incomplete { .. } => exercised += 1u64,
+        .Invalid(_) => exercised += 1u64,
+    }
+
+    let _ = CSeq.parse(slice) catch {
+        RtspError.InvalidCSeq => CSeq { value: 0u32 },
+        _ => {
+            assert false
+            CSeq { value: 0u32 }
+        },
+    }
+    exercised += 1u64
+
+    let _ = SessionView.parse(slice) catch {
+        RtspError.InvalidSession => SessionView { id: [], timeout: .None },
+        _ => {
+            assert false
+            SessionView { id: [], timeout: .None }
+        },
+    }
+    exercised += 1u64
+
+    let _ = RangeView.parse(slice) catch {
+        RtspError.InvalidRange { .. } => .Npt(.Empty),
+        _ => {
+            assert false
+            .Npt(.Empty)
+        },
+    }
+    exercised += 1u64
+
+    let tit: TransportIter = TransportIter.new(slice)
+    loop {
+        let next_t: Option<TransportView> = tit.next() catch {
+            RtspError.InvalidTransport { .. } => .None,
+            _ => {
+                assert false
+                .None
+            },
+        }
+        if next_t is .None { break }
+    }
+    exercised += 1u64
+
+    let rit: RtpInfoIter = RtpInfoIter.new(slice)
+    loop {
+        let next_r: Option<RtpInfoView> = rit.next() catch {
+            RtspError.InvalidRtpInfo { .. } => .None,
+            _ => {
+                assert false
+                .None
+            },
+        }
+        if next_r is .None { break }
+    }
+    exercised += 1u64
+
+    let pit: PublicIter = PublicIter.new(slice)
+    loop {
+        let .Some(_) = pit.next() else { break }
+    }
+    exercised += 1u64
+    assert exercised == 7u64
+}
+
+test "slice_writer_full_stream_roundtrip" {
+    let buf: [u8; 1024] = [0u8; 1024]
+    let sw: SliceRtspWriter = SliceRtspWriter.new()
+    sw.begin_request(mut buf, .Describe, "rtsp://cam.local:554/ch1", .V1_0)?
+    sw.header(mut buf, .Accept, "application/sdp")?
+    sw.header_cseq(mut buf, 1u32)?
+    sw.finish_empty(mut buf)?
+
+    sw.begin_response(mut buf, .V1_0, STATUS_OK, "OK")?
+    sw.header_cseq(mut buf, 1u32)?
+    sw.header(mut buf, .ContentType, "application/sdp")?
+    sw.finish_body(mut buf, "v=0\r\ns=Test\r\n")?
+
+    sw.write_data(mut buf, 3u8, [0x11u8, 0x22u8, 0x33u8, 0x44u8])?
+
+    let wire: [u8] = buf[0u64..sw.len()]
+    let it: MessageStreamIter = MessageStreamIter.new(wire)
+
+    let .Some(.Request(r1)) = it.next()? else { assert false; return }
+    assert r1.method == .Describe
+    assert std.bytes.eq(r1.uri(), "rtsp://cam.local:554/ch1")
+
+    let .Some(.Response(r2)) = it.next()? else { assert false; return }
+    assert r2.status == STATUS_OK
+    assert std.bytes.eq(r2.body(), "v=0\r\ns=Test\r\n")
+
+    let .Some(.Data(d3)) = it.next()? else { assert false; return }
+    assert d3.channel_id == 3u8
+    assert std.bytes.eq(d3.payload, [0x11u8, 0x22u8, 0x33u8, 0x44u8])
+    assert it.next()? is .None
+}
+
+test "writer_clear_reuse_and_explicit_content_length" {
+    let w: RtspWriter = RtspWriter.new()
+    w.begin_request(.Options, "*", .V2_0)?
+    w.header_u64(.ContentLength, 0u64)
+    w.finish_empty()?
+    assert w.len() > 0u64
+
+    w.clear()
+    assert w.len() == 0u64
+    w.begin_response_default(.V2_0, STATUS_OK)?
+    w.header_cseq(5u32)
+    w.header_u64(.ContentLength, 4u64)
+    w.finish_body("PING")?
+    let vec: Vec<u8> = RtspWriter.into_vec(move w)
+    match parse_message(vec.view_of()) {
+        .Complete { message: .Response(resp), consumed } => {
+            assert consumed == vec.len()
+            assert std.bytes.eq(resp.body(), "PING")
+        },
+        _ => assert false,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_typed_headers_only() -> u64 fails { RtspError } {
+    let c: CSeq = CSeq.parse("12345")?
+    let s: SessionView = SessionView.parse("ABC123;timeout=90")?
+    let r1: RangeView = RangeView.parse("npt=0.500-60.000")?
+    let r2: RangeView = RangeView.parse("smpte=00:01:02:10-00:02:00:00")?
+    let r3: RangeView = RangeView.parse("clock=20261231T050000Z-20261231T060000Z")?
+    let acc: u64 = c.value.to_u64() + s.id.len() + (s.timeout ?? 0u32).to_u64()
+    if r1 is .Npt(_) { acc += 1u64 }
+    if r2 is .Smpte(_) { acc += 2u64 }
+    if r3 is .Clock(_) { acc += 4u64 }
+
+    let tit: TransportIter = TransportIter.new("RTP/AVP/TCP;unicast;interleaved=0-1, RTP/AVP;unicast;client_port=5000-5001;ssrc=DEADBEEF")
+    loop {
+        let .Some(tv) = tit.next()? else { break }
+        acc += tv.spec_raw().len()
+    }
+    let rit: RtpInfoIter = RtpInfoIter.new("url=rtsp://cam/v;seq=10;rtptime=90000")
+    loop {
+        let .Some(ri) = rit.next()? else { break }
+        acc += ri.url.len() + (ri.seq ?? 0u16).to_u64()
+    }
+    let pit: PublicIter = PublicIter.new("OPTIONS, DESCRIBE, SETUP, PLAY, TEARDOWN")
+    loop {
+        let .Some(pm) = pit.next() else { break }
+        acc += pm.raw.len()
+    }
+    acc
+}
+
+test "zero_alloc_proof_typed_header_parsers_standalone" {
+    let total: u64 = zero_alloc_typed_headers_only()?
+    assert total > 12400u64
+}
