@@ -1,0 +1,25 @@
+# rtsp-wire (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-alloc RFC 2326/7826 RTSP 1.0/2.0 & interleaved $ RTP/RTCP wire codec: streaming parser, Transport/Range/RTP-Info/Session headers & SliceRtspWriter
+
+- Version: v0.1.0
+- Package name: rtsp_wire
+- Install: `blood pkg add github:Blood-Libs/rtsp-wire@v0.1.0 --name rtsp_wire`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Wire & Network Protocols
+- Repository: https://github.com/Blood-Libs/rtsp-wire
+- Docs: https://blood-libs.github.io/rtsp-wire/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.194 ms vs Rust 0.400 ms (2.06x Rust/Blood)
+- WASM32: Blood 0.222 ms vs Rust 0.544 ms
+- Native ELF: Blood 151.9 KiB vs Rust 554.0 KiB (-73%)
+- Peak RSS: Blood 1876 KiB vs Rust 2404 KiB (-22%)
+
+## Modules (4 source files, 5539 LOC, 25 pub fn)
+- `headers.blood` (1433 LOC, 0 pub fn, 19 pub types)
+- `parser.blood` (828 LOC, 4 pub fn, 8 pub types)
+- `types.blood` (1018 LOC, 17 pub fn, 61 pub types)
+- `writer.blood` (681 LOC, 4 pub fn, 2 pub types)
