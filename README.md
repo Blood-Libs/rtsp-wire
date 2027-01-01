@@ -1,8 +1,18 @@
 # `rtsp_wire` — Pure Blood Zero-Alloc RTSP 1.0 & 2.0 Wire Codec
 
-<!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/rtsp-wire@v0.1.0 --name rtsp_wire` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
-<!-- blood-libs:install:end -->
+<!-- blood-libs:header:start -->
+<p align="left"><a href="https://github.com/Blood-Libs/rtsp-wire/actions/workflows/ci.yml"><img src="https://github.com/Blood-Libs/rtsp-wire/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/blood-v0026.svg" alt="Blood v0.0.26"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/caps-empty.svg" alt="caps: []"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/unsafe-zero.svg" alt="0 unsafe"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/wasm-freestanding.svg" alt="wasm32 0 imports"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/license-mit.svg" alt="MIT"></p>
+
+> **Install (`Blood v0.0.26`):** `blood pkg add github:Blood-Libs/rtsp-wire@v0.1.0 --name rtsp_wire`
+> **Docs & Benchmarks:** [blood-libs.github.io/rtsp-wire/](https://blood-libs.github.io/rtsp-wire/) · **Catalog:** [Blood-Libs Catalog](https://github.com/Blood-Libs/.github/blob/main/CATALOG.md) · **All 340 benchmarks:** [Blood-Libs/benchmarks](https://github.com/Blood-Libs/benchmarks) · **Category:** Web, HTTP & Wire Protocols
+
+| Target | Blood `v0.0.26` | Rust `1.101` | Delta |
+|---|---:|---:|---|
+| Native x86_64 | 0.194 ms | 0.400 ms | **Blood 2.06× faster** |
+| WASM32 `Oz` gz | 3.9 KiB | 93.6 KiB | -96% |
+| Native ELF / RSS | 151.9 KiB / 1876 KiB | 554.0 KiB / 2404 KiB | -73% ELF |
+| LLVM Tests | 37/37 passed (0.86s) | N/A | `0 failed` |
+<!-- blood-libs:header:end -->
 
 Compact, clean-room, zero-allocation streaming wire codec for **RTSP 1.0 (RFC 2326)** and
 **RTSP 2.0 (RFC 7826)** in pure **Blood `v0.0.26`** — designed for IP cameras, ONVIF NVR
